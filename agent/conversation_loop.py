@@ -1296,6 +1296,8 @@ def run_conversation(
                     agent.provider in {"copilot-acp"}
                     or str(agent.base_url or "").lower().startswith("acp://copilot")
                     or str(agent.base_url or "").lower().startswith("acp+tcp://")
+                    or agent.provider == "claude-cli"
+                    or str(agent.base_url or "").lower().startswith("claude-cli://")
                 ):
                     _use_streaming = False
                 # MoA streams only when a display/TTS consumer is present to
