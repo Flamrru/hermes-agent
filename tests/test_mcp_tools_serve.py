@@ -1,0 +1,16 @@
+import json
+
+import mcp_tools_serve
+
+
+def test_mcp_tool_filter_excludes_agent_loop_tools(monkeypatch):
+    defs = [
+        {"type": "function", "function": {"name": "read_file", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "delegate_task", "description": "", "parameters": {"type": "object"}}},
+    ]
+    monkeypatch.setattr("model_tools.get_tool_definitions", lambda quiet_mode=True: defs)
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS", json.dumps(["read_file", "delegate_task"]))
+
+    tools = mcp_tools_serve._mcp_tool_definitions()
+
+    assert [tool["name"] for tool in tools] == ["read_file"]

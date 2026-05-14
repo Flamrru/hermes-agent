@@ -1092,7 +1092,7 @@ def run_conversation(
         
         api_start_time = time.time()
         retry_count = 0
-        max_retries = agent._api_max_retries
+        max_retries = 1 if agent.api_mode == "claude_cli" else agent._api_max_retries
         _retry = TurnRetryState()
         max_compression_attempts = 3
 
@@ -1297,6 +1297,7 @@ def run_conversation(
                     or str(agent.base_url or "").lower().startswith("acp://copilot")
                     or str(agent.base_url or "").lower().startswith("acp+tcp://")
                     or agent.provider == "claude-cli"
+                    or agent.api_mode == "claude_cli"
                     or str(agent.base_url or "").lower().startswith("claude-cli://")
                 ):
                     _use_streaming = False
@@ -1436,6 +1437,18 @@ def run_conversation(
                             error_details.append("response is None")
                         else:
                             error_details.append("Bedrock response invalid (no output or choices)")
+                elif agent.api_mode == "claude_cli":
+                    _ctv = agent._get_transport("chat_completions")
+                    if not _ctv.validate_response(response):
+                        response_invalid = True
+                        if response is None:
+                            error_details.append("response is None")
+                        elif not hasattr(response, 'choices'):
+                            error_details.append("response has no 'choices' attribute")
+                        elif response.choices is None:
+                            error_details.append("response.choices is None")
+                        else:
+                            error_details.append("response.choices is empty")
                 else:
                     _ctv = agent._get_transport()
                     if not _ctv.validate_response(response):
@@ -1638,6 +1651,11 @@ def run_conversation(
                     _bt_fr = agent._get_transport()
                     _bedrock_result = _bt_fr.normalize_response(response)
                     finish_reason = _bedrock_result.finish_reason
+                elif agent.api_mode == "claude_cli":
+                    _cc_fr = agent._get_transport("chat_completions")
+                    _finish_result = _cc_fr.normalize_response(response)
+                    finish_reason = _finish_result.finish_reason
+                    assistant_message = _finish_result
                 else:
                     _cc_fr = agent._get_transport()
                     _finish_result = _cc_fr.normalize_response(response)
@@ -1778,7 +1796,9 @@ def run_conversation(
                     # interim assistant message is byte-identical to what
                     # would have been appended in the non-truncated path.
                     _trunc_msg = None
-                    _trunc_transport = agent._get_transport()
+                    _trunc_transport = agent._get_transport(
+                        "chat_completions" if agent.api_mode == "claude_cli" else None
+                    )
                     if agent.api_mode == "anthropic_messages":
                         _trunc_result = _trunc_transport.normalize_response(
                             response, strip_tool_prefix=agent._is_anthropic_oauth
@@ -1851,7 +1871,7 @@ def run_conversation(
                             "error": _exhaust_error,
                         }
 
-                    if agent.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
+                    if agent.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages", "claude_cli"}:
                         assistant_message = _trunc_msg
                         # ── Content-filter stream stall → fallback (#32421) ──
                         # When the provider's output-layer safety filter (e.g.
@@ -1962,7 +1982,7 @@ def run_conversation(
                                 "error": "Response remained truncated after 4 continuation attempts",
                             }
 
-                    if agent.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
+                    if agent.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages", "claude_cli"}:
                         assistant_message = _trunc_msg
                         if assistant_message is not None and _trunc_has_tool_calls:
                             _is_stub_stall = (
@@ -4253,7 +4273,9 @@ def run_conversation(
             break
 
         try:
-            _transport = agent._get_transport()
+            _transport = agent._get_transport(
+                "chat_completions" if agent.api_mode == "claude_cli" else None
+            )
             _normalize_kwargs = {}
             if agent.api_mode == "anthropic_messages":
                 _normalize_kwargs["strip_tool_prefix"] = agent._is_anthropic_oauth

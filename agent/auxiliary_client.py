@@ -1843,6 +1843,13 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
             logger.debug("Auxiliary api-key chain: %s is unhealthy, skipping", provider_id)
             continue
         if provider_id == "anthropic":
+            if _main_runtime_is_claude_cli_anthropic():
+                client, model = _build_claude_cli_auxiliary_client()
+                logger.info(
+                    "Auxiliary API-key fallback: routing anthropic (%s) through claude_cli",
+                    model,
+                )
+                return client, model
             # Only try anthropic when the user has explicitly configured it.
             # Without this gate, Claude Code credentials get silently used
             # as auxiliary fallback when the user's primary provider fails.
@@ -2273,6 +2280,21 @@ def clear_runtime_main() -> None:
     _RUNTIME_MAIN_BASE_URL = ""
     _RUNTIME_MAIN_API_KEY = ""
     _RUNTIME_MAIN_API_MODE = ""
+
+
+def _read_main_api_mode() -> str:
+    """Read the user's configured main provider API mode from config.yaml."""
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        model_cfg = cfg.get("model", {})
+        if isinstance(model_cfg, dict):
+            api_mode = model_cfg.get("api_mode", "")
+            if isinstance(api_mode, str) and api_mode.strip():
+                return api_mode.strip().lower()
+    except Exception:
+        pass
+    return ""
 
 
 def _resolve_custom_runtime() -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -2706,6 +2728,37 @@ def _normalize_main_runtime(main_runtime: Optional[Dict[str, Any]]) -> Dict[str,
     if isinstance(provider, str):
         normalized["provider"] = provider.lower()
     return normalized
+
+
+def _main_runtime_is_claude_cli_anthropic(
+    *,
+    api_mode: Optional[str] = None,
+    main_runtime: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True when Anthropic is configured as a Claude CLI runtime."""
+    runtime = _normalize_main_runtime(main_runtime)
+    runtime_provider = runtime.get("provider") or _read_main_provider()
+    runtime_api_mode = (
+        str(api_mode or "").strip().lower()
+        or runtime.get("api_mode", "").strip().lower()
+        or _read_main_api_mode()
+    )
+    return runtime_provider == "anthropic" and runtime_api_mode == "claude_cli"
+
+
+def _build_claude_cli_auxiliary_client(
+    model: Optional[str] = None,
+    *,
+    async_mode: bool = False,
+) -> Tuple[Any, str]:
+    """Build an auxiliary client that routes Anthropic work through Claude CLI."""
+    from agent.claude_cli_client import AsyncClaudeCLIClient, ClaudeCLIClient
+
+    final_model = model or _get_aux_model_for_provider("anthropic") or "claude-haiku-4-5-20251001"
+    sync_client = ClaudeCLIClient()
+    if async_mode:
+        return AsyncClaudeCLIClient(sync_client), final_model
+    return sync_client, final_model
 
 
 def _get_provider_chain() -> List[tuple]:
@@ -4221,8 +4274,20 @@ def _resolve_auto(
         except Exception:
             logger.debug("MoA aux resolution to aggregator failed", exc_info=True)
 
+    main_api_mode = (
+        runtime_api_mode.strip().lower()
+        or _read_main_api_mode()
+    )
     if (main_provider and main_model
             and main_provider not in {"auto", ""}):
+        if main_provider == "anthropic" and main_api_mode == "claude_cli":
+            client, resolved = _build_claude_cli_auxiliary_client(main_model)
+            logger.info(
+                "Auxiliary auto-detect: routing main provider anthropic (%s) through claude_cli",
+                resolved or main_model,
+            )
+            return client, resolved or main_model
+
         resolved_provider = main_provider
         explicit_base_url = runtime_base_url or None
         explicit_api_key = None
@@ -4321,6 +4386,13 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         return AsyncAnthropicAuxiliaryClient(sync_client), model
     if isinstance(sync_client, BedrockAuxiliaryClient):
         return AsyncBedrockAuxiliaryClient(sync_client), model
+    try:
+        from agent.claude_cli_client import AsyncClaudeCLIClient, ClaudeCLIClient
+
+        if isinstance(sync_client, ClaudeCLIClient):
+            return AsyncClaudeCLIClient(sync_client), model
+    except ImportError:
+        pass
     try:
         from agent.gemini_native_adapter import GeminiNativeClient, AsyncGeminiNativeClient
 
@@ -4442,6 +4514,13 @@ def resolve_provider_client(
     original_provider = (provider or "").strip().lower()
     # Normalise aliases
     provider = _normalize_aux_provider(provider)
+    if provider == "anthropic" and str(api_mode or "").strip().lower() == "claude_cli":
+        client, final_model = _build_claude_cli_auxiliary_client(model, async_mode=async_mode)
+        logger.info(
+            "Auxiliary provider anthropic (%s) routed through claude_cli",
+            final_model or "default",
+        )
+        return client, final_model
 
     # Universal model-resolution fallback chain.  Callers (notably title
     # generation, vision, session search, and other auxiliary tasks) can
@@ -4880,6 +4959,13 @@ def resolve_provider_client(
 
     if pconfig.auth_type == "api_key":
         if provider == "anthropic":
+            if _main_runtime_is_claude_cli_anthropic(api_mode=api_mode, main_runtime=main_runtime):
+                client, final_model = _build_claude_cli_auxiliary_client(model, async_mode=async_mode)
+                logger.info(
+                    "Auxiliary provider anthropic (%s) routed through main claude_cli runtime",
+                    final_model or "default",
+                )
+                return client, final_model
             client, default_model = _try_anthropic(explicit_api_key=explicit_api_key)
             if client is None:
                 logger.warning("resolve_provider_client: anthropic requested but no Anthropic credentials found")
@@ -5341,9 +5427,17 @@ def resolve_vision_provider_client(
         #   4. Stop
         main_provider = _read_main_provider()
         main_model = _read_main_model()
+        main_api_mode = _read_main_api_mode()
         if main_provider and main_provider not in {"auto", ""}:
             vision_model = _PROVIDER_VISION_MODELS.get(main_provider, main_model)
-            if main_provider == "nous":
+            if main_provider == "anthropic" and main_api_mode == "claude_cli":
+                sync_client, default_model = _build_claude_cli_auxiliary_client(vision_model)
+                logger.info(
+                    "Vision auto-detect: routing main provider anthropic (%s) through claude_cli",
+                    default_model or vision_model,
+                )
+                return _finalize(main_provider, sync_client, default_model)
+            elif main_provider == "nous":
                 sync_client, default_model = _resolve_strict_vision_backend(
                     main_provider, vision_model
                 )

@@ -223,6 +223,7 @@ def check_compression_model_feasibility(agent: Any) -> None:
             return
 
         aux_base_url = str(getattr(client, "base_url", ""))
+        aux_is_claude_cli = aux_base_url.lower().startswith("claude-cli://")
         # ``client.api_key`` may be a callable (Azure Foundry Entra ID
         # bearer provider). The context-length resolver chain expects a
         # string, but it only needs a key for live catalogue probes
@@ -233,17 +234,36 @@ def check_compression_model_feasibility(agent: Any) -> None:
         _raw_aux_key = getattr(client, "api_key", "")
         aux_api_key = "" if (callable(_raw_aux_key) and not isinstance(_raw_aux_key, str)) else str(_raw_aux_key or "")
 
-        aux_context = get_model_context_length(
-            aux_model,
-            base_url=aux_base_url,
-            api_key=aux_api_key,
-            config_context_length=getattr(agent, "_aux_compression_context_length_config", None),
-            # Each model must be resolved with its own provider so that
-            # provider-specific paths (e.g. Bedrock static table, OpenRouter API)
-            # are invoked for the correct client, not inherited from the main model.
-            provider=(_aux_cfg_provider if _aux_cfg_provider and _aux_cfg_provider != "auto" else getattr(agent, "provider", "")),
-            custom_providers=agent._custom_providers,
-        )
+        if _aux_cfg_provider and _aux_cfg_provider != "auto":
+            aux_provider_for_metadata = _aux_cfg_provider
+        elif aux_is_claude_cli:
+            aux_provider_for_metadata = "claude-cli"
+        else:
+            aux_provider_for_metadata = getattr(agent, "provider", "")
+
+        main_model = getattr(agent, "model", "") or ""
+        main_context = getattr(agent.context_compressor, "context_length", None)
+        aux_context_override = getattr(agent, "_aux_compression_context_length_config", None)
+        if (
+            aux_is_claude_cli
+            and aux_model == main_model
+            and main_context
+            and not aux_context_override
+        ):
+            aux_context = main_context
+        else:
+            aux_context = get_model_context_length(
+                aux_model,
+                base_url=aux_base_url,
+                api_key=aux_api_key,
+                config_context_length=aux_context_override,
+                # Each model must be resolved with its own provider so that
+                # provider-specific paths (e.g. Bedrock static table,
+                # OpenRouter API) are invoked for the correct client, not
+                # inherited from the main model.
+                provider=aux_provider_for_metadata,
+                custom_providers=agent._custom_providers,
+            )
 
         # Hard floor: the auxiliary compression model must have at least
         # MINIMUM_CONTEXT_LENGTH (64K) tokens of context.  The main model
@@ -298,6 +318,9 @@ def check_compression_model_feasibility(agent: Any) -> None:
                 if _aux_cfg_provider and _aux_cfg_provider != "auto"
                 else ""
             )
+            if not _aux_provider_label:
+                if aux_is_claude_cli:
+                    _aux_provider_label = "claude-cli"
             if not _aux_provider_label:
                 try:
                     from urllib.parse import urlparse

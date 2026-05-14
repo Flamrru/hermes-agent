@@ -389,7 +389,7 @@ class TestApiKeyProviderStatus:
         assert status["logged_in"] is True
         assert status["command"] == "claude"
         assert status["resolved_command"] == "/usr/local/bin/claude"
-        assert status["args"] == ["--no-session-persistence", "--tools", ""]
+        assert status["args"] == []
         assert status["base_url"] == "claude-cli://local"
 
     def test_get_auth_status_dispatches_to_external_process(self, monkeypatch):
@@ -516,7 +516,7 @@ class TestResolveApiKeyProviderCredentials:
         assert creds["api_key"] == "claude-cli"
         assert creds["base_url"] == "claude-cli://local"
         assert creds["command"] == "/usr/local/bin/claude"
-        assert creds["args"] == ["--no-session-persistence", "--tools", ""]
+        assert creds["args"] == []
         assert creds["source"] == "process"
 
     def test_resolve_kimi_with_key(self, monkeypatch):
@@ -736,7 +736,7 @@ class TestRuntimeProviderResolution:
         assert result["api_key"] == "claude-cli"
         assert result["base_url"] == "claude-cli://local"
         assert result["command"] == "/usr/local/bin/claude"
-        assert result["args"] == ["--no-session-persistence", "--tools", ""]
+        assert result["args"] == []
 
 
 # =============================================================================

@@ -3859,6 +3859,17 @@ def validate_requested_model(
             "message": "Model names cannot contain spaces.",
         }
 
+    if api_mode == "claude_cli" and normalized == "anthropic":
+        return {
+            "accepted": True,
+            "persist": True,
+            "recognized": False,
+            "message": (
+                "Model will be validated by Claude Code CLI at runtime; "
+                "Hermes is not calling Anthropic's API directly."
+            ),
+        }
+
     if normalized == "lmstudio":
         from hermes_cli.auth import AuthError
         # Use probe_lmstudio_models so we can distinguish None (unreachable

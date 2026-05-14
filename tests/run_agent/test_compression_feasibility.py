@@ -171,6 +171,72 @@ def test_feasibility_check_passes_live_main_runtime():
     )
 
 
+def test_claude_cli_compression_same_model_uses_main_context():
+    """Claude CLI auto compression on the main model should not probe Anthropic API metadata."""
+    agent = _make_agent(main_context=1_000_000, threshold_percent=0.50)
+    agent.model = "claude-opus-4-7"
+    agent.provider = "anthropic"
+    agent.base_url = ""
+    agent.api_key = "claude-cli"
+    agent.api_mode = "claude_cli"
+
+    mock_client = MagicMock()
+    mock_client.base_url = "claude-cli://local"
+    mock_client.api_key = "claude-cli"
+
+    messages = []
+    agent._emit_status = lambda msg: messages.append(msg)
+
+    with (
+        patch("agent.auxiliary_client.get_text_auxiliary_client", return_value=(mock_client, "claude-opus-4-7")),
+        patch("agent.auxiliary_client._resolve_task_provider_model", return_value=("auto", None, None, None, None)),
+        patch("agent.model_metadata.get_model_context_length") as mock_ctx_len,
+    ):
+        agent._check_compression_model_feasibility()
+
+    mock_ctx_len.assert_not_called()
+    assert messages == []
+    assert agent._compression_warning is None
+    assert agent.context_compressor.threshold_tokens == 500_000
+
+
+def test_claude_cli_compression_aux_metadata_uses_claude_cli_provider():
+    """A separate Claude CLI compression model should use static CLI/Anthropic metadata, not Anthropic API probing."""
+    agent = _make_agent(main_context=1_000_000, threshold_percent=0.50)
+    agent.model = "claude-opus-4-7"
+    agent.provider = "anthropic"
+    agent.base_url = ""
+    agent.api_key = "claude-cli"
+    agent.api_mode = "claude_cli"
+
+    mock_client = MagicMock()
+    mock_client.base_url = "claude-cli://local"
+    mock_client.api_key = "claude-cli"
+
+    messages = []
+    agent._emit_status = lambda msg: messages.append(msg)
+
+    with (
+        patch("agent.auxiliary_client.get_text_auxiliary_client", return_value=(mock_client, "claude-haiku-4-5-20251001")),
+        patch("agent.auxiliary_client._resolve_task_provider_model", return_value=("auto", None, None, None, None)),
+        patch("agent.model_metadata.get_model_context_length", return_value=200_000) as mock_ctx_len,
+    ):
+        agent._check_compression_model_feasibility()
+
+    mock_ctx_len.assert_called_once_with(
+        "claude-haiku-4-5-20251001",
+        base_url="claude-cli://local",
+        api_key="claude-cli",
+        config_context_length=None,
+        provider="claude-cli",
+        custom_providers=[],
+    )
+    assert len(messages) == 1
+    assert "claude-cli" in messages[0]
+    assert "api.anthropic.com" not in messages[0]
+    assert agent.context_compressor.threshold_tokens == 200_000
+
+
 @patch("agent.model_metadata.get_model_context_length", return_value=1_000_000)
 @patch("agent.auxiliary_client.get_text_auxiliary_client")
 def test_feasibility_check_passes_config_context_length(mock_get_client, mock_ctx_len):

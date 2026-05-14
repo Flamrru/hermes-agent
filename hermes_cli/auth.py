@@ -6309,7 +6309,7 @@ def get_external_process_provider_status(provider_id: str) -> Dict[str, Any]:
             or "claude"
         )
         raw_args = os.getenv("HERMES_CLAUDE_CLI_ARGS", "").strip()
-        args = shlex.split(raw_args) if raw_args else ["--no-session-persistence", "--tools", ""]
+        args = shlex.split(raw_args) if raw_args else []
     else:
         command = (
             os.getenv("HERMES_COPILOT_ACP_COMMAND", "").strip()
@@ -6558,7 +6558,7 @@ def resolve_external_process_provider_credentials(provider_id: str) -> Dict[str,
             or "claude"
         )
         raw_args = os.getenv("HERMES_CLAUDE_CLI_ARGS", "").strip()
-        args = shlex.split(raw_args) if raw_args else ["--no-session-persistence", "--tools", ""]
+        args = shlex.split(raw_args) if raw_args else []
     else:
         command = (
             os.getenv("HERMES_COPILOT_ACP_COMMAND", "").strip()

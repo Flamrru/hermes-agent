@@ -4045,8 +4045,8 @@ def _model_flow_claude_cli(config, current_model=""):
     resolved_command = status.get("resolved_command") or status.get("command") or "claude"
     effective_base = status.get("base_url") or pconfig.inference_base_url
 
-    print("  Claude Code CLI delegates Hermes turns to `claude -p`.")
-    print("  Hermes keeps model switching and tool orchestration; Claude CLI supplies the model response.")
+    print("  Claude Code CLI delegates Anthropic turns to `claude -p`.")
+    print("  Hermes keeps provider/model routing canonical and uses Claude CLI as the runtime.")
     print(f"  Command: {resolved_command}")
     print(f"  Backend marker: {effective_base}")
     print()
@@ -4080,13 +4080,14 @@ def _model_flow_claude_cli(config, current_model=""):
     if not isinstance(model, dict):
         model = {"default": model} if model else {}
         cfg["model"] = model
-    model["provider"] = provider_id
-    model["base_url"] = creds.get("base_url") or effective_base
-    model["api_mode"] = "chat_completions"
+    model["provider"] = "anthropic"
+    model["runtime"] = "claude-cli"
+    model["api_mode"] = "claude_cli"
+    model.pop("base_url", None)
     save_config(cfg)
     deactivate_provider()
 
-    print(f"Default model set to: {selected} (via {pconfig.name})")
+    print(f"Default model set to: {selected} (Anthropic via {pconfig.name})")
 
 
 def _prompt_api_key(pconfig, existing_key: str, provider_id: str = "") -> tuple:

@@ -236,6 +236,26 @@ class TestResolveAutoMainFirst:
             "title_generation", "nvidia", reason="main provider unavailable")
         mock_openrouter.assert_not_called()
 
+    def test_claude_cli_main_routes_anthropic_aux_through_cli(self):
+        """Claude CLI main runtime must translate Anthropic aux to Claude CLI."""
+        with patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            side_effect=AssertionError("direct Anthropic should be skipped"),
+        ), patch(
+            "agent.auxiliary_client._get_provider_chain",
+            return_value=[("empty", lambda: (None, None))],
+        ):
+            from agent.auxiliary_client import _resolve_auto
+
+            client, model = _resolve_auto(main_runtime={
+                "provider": "anthropic",
+                "model": "claude-opus-4-7",
+                "api_mode": "claude_cli",
+            })
+
+        assert getattr(client, "base_url", "") == "claude-cli://local"
+        assert model == "claude-opus-4-7"
+
     def test_no_main_config_uses_chain_directly(self):
         """No main provider configured → skip step 1, use chain (no regression)."""
         chain_client = MagicMock()
@@ -336,6 +356,55 @@ class TestResolveAutoMainFirst:
         assert mock_resolve.call_args.kwargs["explicit_api_key"] == "tp-test-key"
         assert mock_resolve.call_args.kwargs["api_mode"] == "chat_completions"
 
+    def test_resolve_provider_client_routes_claude_cli_anthropic(self):
+        """Explicit anthropic + claude_cli returns the Claude CLI facade."""
+        with patch(
+            "agent.auxiliary_client._try_anthropic",
+            side_effect=AssertionError("_try_anthropic should not be called"),
+        ):
+            from agent.auxiliary_client import resolve_provider_client
+
+            client, model = resolve_provider_client(
+                "anthropic",
+                "claude-opus-4-7",
+                api_mode="claude_cli",
+            )
+
+        assert getattr(client, "base_url", "") == "claude-cli://local"
+        assert model == "claude-opus-4-7"
+
+    def test_api_key_fallback_routes_anthropic_through_claude_cli(self):
+        """When main is Claude CLI, API-key fallback must not use Anthropic API."""
+        from collections import OrderedDict
+        from hermes_cli.auth import ProviderConfig
+
+        fake_registry = OrderedDict({
+            "anthropic": ProviderConfig(
+                id="anthropic",
+                name="Anthropic",
+                auth_type="api_key",
+                inference_base_url="https://api.anthropic.com",
+                api_key_env_vars=("ANTHROPIC_API_KEY",),
+            ),
+        })
+
+        with patch(
+            "agent.auxiliary_client._read_main_provider", return_value="anthropic",
+        ), patch(
+            "agent.auxiliary_client._read_main_api_mode", return_value="claude_cli",
+        ), patch(
+            "hermes_cli.auth.PROVIDER_REGISTRY", fake_registry,
+        ), patch(
+            "agent.auxiliary_client._try_anthropic",
+            side_effect=AssertionError("_try_anthropic should not be called"),
+        ):
+            from agent.auxiliary_client import _resolve_api_key_provider
+
+            client, model = _resolve_api_key_provider()
+
+        assert getattr(client, "base_url", "") == "claude-cli://local"
+        assert model == "claude-haiku-4-5-20251001"
+
 
 # ── Vision — resolve_vision_provider_client ─────────────────────────────────
 
@@ -374,6 +443,29 @@ class TestResolveVisionMainFirst:
         assert mock_resolve.call_args.args[0] == "openrouter"
         assert mock_resolve.call_args.args[1] == "anthropic/claude-sonnet-4.6"
         assert mock_resolve.call_args.kwargs.get("is_vision") is True
+
+    def test_claude_cli_main_vision_routes_anthropic_through_cli(self):
+        """Vision auto translates Anthropic main runtime to Claude CLI."""
+        with patch(
+            "agent.auxiliary_client._read_main_provider", return_value="anthropic",
+        ), patch(
+            "agent.auxiliary_client._read_main_model", return_value="claude-opus-4-7",
+        ), patch(
+            "agent.auxiliary_client._read_main_api_mode", return_value="claude_cli",
+        ), patch(
+            "agent.auxiliary_client.resolve_provider_client",
+            side_effect=AssertionError("direct Anthropic should be skipped"),
+        ), patch(
+            "agent.auxiliary_client._resolve_task_provider_model",
+            return_value=("auto", None, None, None, None),
+        ):
+            from agent.auxiliary_client import resolve_vision_provider_client
+
+            provider, client, model = resolve_vision_provider_client()
+
+        assert provider == "anthropic"
+        assert getattr(client, "base_url", "") == "claude-cli://local"
+        assert model == "claude-opus-4-7"
 
     def test_nous_main_vision_uses_paid_nous_vision_backend(self):
         """Paid Nous main → aux vision uses the dedicated Nous vision backend."""

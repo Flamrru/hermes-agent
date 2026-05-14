@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -1018,6 +1019,21 @@ def try_recover_primary_transport(
             )
             agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
             agent.client = None
+        elif agent.api_mode == "claude_cli":
+            from agent.claude_cli_runtime import ClaudeCliRuntime
+
+            agent.client = None
+            agent._anthropic_client = None
+            agent._is_anthropic_oauth = False
+            agent.acp_command = (rt.get("client_kwargs") or {}).get("command") or agent.acp_command
+            agent.acp_args = list((rt.get("client_kwargs") or {}).get("args") or [])
+            agent._claude_cli_runtime = ClaudeCliRuntime(
+                command=agent.acp_command,
+                args=list(agent.acp_args or []),
+                cwd=os.getcwd(),
+                session_key=getattr(agent, "_gateway_session_key", None),
+                session_id=getattr(agent, "session_id", None),
+            )
         else:
             agent.client = agent._create_openai_client(
                 dict(rt["client_kwargs"]),
@@ -1190,6 +1206,21 @@ def restore_primary_runtime(agent) -> bool:
             )
             agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
             agent.client = None
+        elif agent.api_mode == "claude_cli":
+            from agent.claude_cli_runtime import ClaudeCliRuntime
+
+            agent.client = None
+            agent._anthropic_client = None
+            agent._is_anthropic_oauth = False
+            agent.acp_command = (rt.get("client_kwargs") or {}).get("command") or agent.acp_command
+            agent.acp_args = list((rt.get("client_kwargs") or {}).get("args") or [])
+            agent._claude_cli_runtime = ClaudeCliRuntime(
+                command=agent.acp_command,
+                args=list(agent.acp_args or []),
+                cwd=os.getcwd(),
+                session_key=getattr(agent, "_gateway_session_key", None),
+                session_id=getattr(agent, "session_id", None),
+            )
         else:
             agent.client = agent._create_openai_client(
                 dict(rt["client_kwargs"]),
@@ -1842,6 +1873,9 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
             "_anthropic_base_url",
             "_is_anthropic_oauth",
             "_config_context_length",
+            "_claude_cli_runtime",
+            "acp_command",
+            "acp_args",
         )
     }
     # _client_kwargs is a dict — snapshot a shallow copy so mutating the
@@ -1877,7 +1911,9 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         # to keep the current URL. See #47828.
         old_norm_provider = (old_provider or "").strip().lower()
         new_norm_provider = (new_provider or "").strip().lower()
-        if base_url:
+        if api_mode == "claude_cli":
+            agent.base_url = ""
+        elif base_url:
             agent.base_url = base_url
         elif old_norm_provider != new_norm_provider:
             raise ValueError(
@@ -1917,7 +1953,33 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
                 )
 
         # ── Build new client ──
-        if (new_provider or "").strip().lower() == "moa":
+        if api_mode == "claude_cli":
+            from agent.claude_cli_runtime import (
+                ClaudeCliRuntime,
+                resolve_claude_cli_args,
+                resolve_claude_cli_command,
+            )
+
+            agent.api_key = api_key or "claude-cli"
+            agent._anthropic_client = None
+            agent._is_anthropic_oauth = False
+            agent.client = None
+            agent.acp_command = resolve_claude_cli_command()
+            agent.acp_args = resolve_claude_cli_args()
+            agent._client_kwargs = {
+                "api_key": agent.api_key,
+                "base_url": "",
+                "command": agent.acp_command,
+                "args": list(agent.acp_args or []),
+            }
+            agent._claude_cli_runtime = ClaudeCliRuntime(
+                command=agent.acp_command,
+                args=list(agent.acp_args or []),
+                cwd=os.getcwd(),
+                session_key=getattr(agent, "_gateway_session_key", None),
+                session_id=getattr(agent, "session_id", None),
+            )
+        elif (new_provider or "").strip().lower() == "moa":
             from agent.moa_loop import MoAClient
 
             # The MoA virtual provider speaks only chat.completions via the

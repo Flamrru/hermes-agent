@@ -258,6 +258,22 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
             client=request_client,
             on_first_delta=getattr(agent, "_codex_on_first_delta", None),
         )
+    if agent.api_mode == "claude_cli":
+        if agent._claude_cli_runtime is None:
+            from agent.claude_cli_runtime import ClaudeCliRuntime
+
+            agent._claude_cli_runtime = ClaudeCliRuntime(
+                command=getattr(agent, "acp_command", None),
+                args=list(getattr(agent, "acp_args", []) or []),
+                cwd=os.getcwd(),
+                session_key=getattr(agent, "_gateway_session_key", None),
+                session_id=getattr(agent, "session_id", None),
+            )
+        return agent._claude_cli_runtime.complete(
+            **api_kwargs,
+            timeout=get_provider_request_timeout(agent.provider, agent.model),
+            stream_callback=getattr(agent, "stream_delta_callback", None),
+        )
     if agent.api_mode == "anthropic_messages":
         return agent._anthropic_messages_create(api_kwargs)
     if agent.api_mode == "bedrock_converse":
@@ -777,6 +793,17 @@ def interruptible_api_call(agent, api_kwargs: dict):
 def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
     tools_for_api = agent.tools
+
+    if agent.api_mode == "claude_cli":
+        return {
+            "model": agent.model,
+            "messages": api_messages,
+            "tools": tools_for_api,
+            "max_tokens": agent.max_tokens,
+            "reasoning_config": agent.reasoning_config,
+            "request_overrides": agent.request_overrides,
+            "user_task": None,
+        }
 
     if agent.api_mode == "anthropic_messages":
         _transport = agent._get_transport()
@@ -1984,6 +2011,14 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             return agent._interruptible_api_call(api_kwargs)
         finally:
             agent._codex_on_first_delta = None
+
+    if agent.api_mode == "claude_cli":
+        if on_first_delta:
+            try:
+                on_first_delta()
+            except Exception:
+                pass
+        return agent._interruptible_api_call(api_kwargs)
 
     # Bedrock Converse uses boto3's converse_stream() with real-time delta
     # callbacks — same UX as Anthropic and chat_completions streaming.

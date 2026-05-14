@@ -346,6 +346,7 @@ _VALID_API_MODES = {
     # `model.openai_runtime == "codex_app_server"` AND provider in
     # {"openai", "openai-codex"}. Default is unchanged.
     "codex_app_server",
+    "claude_cli",
 }
 
 
@@ -415,6 +416,20 @@ def _resolve_runtime_from_pool_entry(
     base_url = (getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or "").rstrip("/")
     api_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
     api_mode = "chat_completions"
+    if provider == "anthropic":
+        try:
+            from agent.claude_cli_runtime import (
+                build_claude_cli_runtime_config,
+                is_claude_cli_runtime_config,
+            )
+
+            if is_claude_cli_runtime_config(model_cfg):
+                return build_claude_cli_runtime_config(
+                    requested_provider=requested_provider,
+                    source="process",
+                )
+        except Exception:
+            pass
     if provider == "openai-codex":
         api_mode = "codex_responses"
         base_url = base_url or DEFAULT_CODEX_BASE_URL
@@ -1661,6 +1676,21 @@ def resolve_runtime_provider(
         explicit_base_url=explicit_base_url,
     )
     model_cfg = _get_model_config()
+    if provider == "anthropic":
+        try:
+            from agent.claude_cli_runtime import (
+                build_claude_cli_runtime_config,
+                is_claude_cli_runtime_config,
+            )
+
+            if is_claude_cli_runtime_config(model_cfg):
+                return build_claude_cli_runtime_config(
+                    requested_provider=requested_provider,
+                    source="process",
+                )
+        except Exception:
+            logger.exception("Failed to resolve Claude CLI runtime")
+            raise
     explicit_runtime = _resolve_explicit_runtime(
         provider=provider,
         requested_provider=requested_provider,
