@@ -7,13 +7,18 @@ from agent.context_compressor import ContextCompressor, SUMMARY_PREFIX
 
 def _compressor() -> ContextCompressor:
     with patch("agent.context_compressor.get_model_context_length", return_value=100000):
-        return ContextCompressor(
+        compressor = ContextCompressor(
             model="test/model",
             threshold_percent=0.85,
-            protect_first_n=1,
+            protect_first_n=0,
             protect_last_n=1,
             quiet_mode=True,
         )
+    # These fixtures are intentionally tiny. Keep the tail budget tiny too so
+    # the test exercises iterative summary continuity instead of protecting the
+    # whole conversation as recent context.
+    compressor.tail_token_budget = 1
+    return compressor
 
 
 def _response(content: str):

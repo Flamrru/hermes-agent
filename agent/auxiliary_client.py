@@ -2746,16 +2746,24 @@ def _main_runtime_is_claude_cli_anthropic(
     return runtime_provider == "anthropic" and runtime_api_mode == "claude_cli"
 
 
+def _claude_cli_aux_session_key(task: Optional[str]) -> str:
+    task_name = str(task or "generic").strip().lower() or "generic"
+    safe = "".join(ch if ch.isalnum() or ch in {"_", "-", "."} else "_" for ch in task_name)
+    return f"auxiliary:{safe}"
+
+
 def _build_claude_cli_auxiliary_client(
     model: Optional[str] = None,
     *,
     async_mode: bool = False,
+    task: Optional[str] = None,
 ) -> Tuple[Any, str]:
     """Build an auxiliary client that routes Anthropic work through Claude CLI."""
     from agent.claude_cli_client import AsyncClaudeCLIClient, ClaudeCLIClient
 
     final_model = model or _get_aux_model_for_provider("anthropic") or "claude-haiku-4-5-20251001"
-    sync_client = ClaudeCLIClient()
+    session_key = _claude_cli_aux_session_key(task)
+    sync_client = ClaudeCLIClient(session_key=session_key, task_id=session_key)
     if async_mode:
         return AsyncClaudeCLIClient(sync_client), final_model
     return sync_client, final_model
@@ -3461,6 +3469,7 @@ def _retry_same_provider_sync(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=False,
+            task=task,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -3470,6 +3479,7 @@ def _retry_same_provider_sync(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            auxiliary_task=task,
         )
     if retry_client is None:
         raise RuntimeError(
@@ -3518,6 +3528,7 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=True,
+            task=task,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -3527,6 +3538,7 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            auxiliary_task=task,
         )
     if retry_client is None:
         raise RuntimeError(
@@ -4179,6 +4191,7 @@ def _resolve_single_provider(
 
 def _resolve_auto(
     main_runtime: Optional[Dict[str, Any]] = None,
+    *,
     task: Optional[str] = None,
 ) -> Tuple[Optional[OpenAI], Optional[str]]:
     """Full auto-detection chain.
@@ -4281,7 +4294,7 @@ def _resolve_auto(
     if (main_provider and main_model
             and main_provider not in {"auto", ""}):
         if main_provider == "anthropic" and main_api_mode == "claude_cli":
-            client, resolved = _build_claude_cli_auxiliary_client(main_model)
+            client, resolved = _build_claude_cli_auxiliary_client(main_model, task=task)
             logger.info(
                 "Auxiliary auto-detect: routing main provider anthropic (%s) through claude_cli",
                 resolved or main_model,
@@ -4474,6 +4487,7 @@ def resolve_provider_client(
     main_runtime: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
     task: Optional[str] = None,
+    auxiliary_task: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Central router: given a provider name and optional model, return a
     configured client with the correct auth, base URL, and API format.
@@ -4505,6 +4519,7 @@ def resolve_provider_client(
     Returns:
         (client, resolved_model) or (None, None) if auth is unavailable.
     """
+    auxiliary_task = auxiliary_task if auxiliary_task is not None else task
     _validate_proxy_env_urls()
     # Preserve the original provider name before alias normalization so a
     # user-declared ``custom_providers`` entry whose name coincidentally
@@ -4515,7 +4530,11 @@ def resolve_provider_client(
     # Normalise aliases
     provider = _normalize_aux_provider(provider)
     if provider == "anthropic" and str(api_mode or "").strip().lower() == "claude_cli":
-        client, final_model = _build_claude_cli_auxiliary_client(model, async_mode=async_mode)
+        client, final_model = _build_claude_cli_auxiliary_client(
+            model,
+            async_mode=async_mode,
+            task=auxiliary_task,
+        )
         logger.info(
             "Auxiliary provider anthropic (%s) routed through claude_cli",
             final_model or "default",
@@ -4609,7 +4628,7 @@ def resolve_provider_client(
 
     # ── Auto: try all providers in priority order ────────────────────
     if provider == "auto":
-        client, resolved = _resolve_auto(main_runtime=main_runtime, task=task)
+        client, resolved = _resolve_auto(main_runtime=main_runtime, task=auxiliary_task)
         if client is None:
             return None, None
         # When auto-detection lands on a non-OpenRouter provider (e.g. a
@@ -4960,7 +4979,11 @@ def resolve_provider_client(
     if pconfig.auth_type == "api_key":
         if provider == "anthropic":
             if _main_runtime_is_claude_cli_anthropic(api_mode=api_mode, main_runtime=main_runtime):
-                client, final_model = _build_claude_cli_auxiliary_client(model, async_mode=async_mode)
+                client, final_model = _build_claude_cli_auxiliary_client(
+                    model,
+                    async_mode=async_mode,
+                    task=auxiliary_task,
+                )
                 logger.info(
                     "Auxiliary provider anthropic (%s) routed through main claude_cli runtime",
                     final_model or "default",
@@ -5111,6 +5134,8 @@ def resolve_provider_client(
                     base_url=base_url,
                     command=command,
                     args=args,
+                    session_key=_claude_cli_aux_session_key(auxiliary_task),
+                    task_id=_claude_cli_aux_session_key(auxiliary_task),
                 )
             logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
             return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
@@ -5375,6 +5400,7 @@ def resolve_vision_provider_client(
     base_url: Optional[str] = None,
     api_key: Optional[str] = None,
     async_mode: bool = False,
+    task: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[Any], Optional[str]]:
     """Resolve the client actually used for vision tasks.
 
@@ -5431,7 +5457,10 @@ def resolve_vision_provider_client(
         if main_provider and main_provider not in {"auto", ""}:
             vision_model = _PROVIDER_VISION_MODELS.get(main_provider, main_model)
             if main_provider == "anthropic" and main_api_mode == "claude_cli":
-                sync_client, default_model = _build_claude_cli_auxiliary_client(vision_model)
+                sync_client, default_model = _build_claude_cli_auxiliary_client(
+                    vision_model,
+                    task=task or "vision",
+                )
                 logger.info(
                     "Vision auto-detect: routing main provider anthropic (%s) through claude_cli",
                     default_model or vision_model,
@@ -5507,7 +5536,8 @@ def resolve_vision_provider_client(
                     api_mode=rpc_api_mode,
                     explicit_base_url=rpc_base_url,
                     explicit_api_key=rpc_api_key,
-                    is_vision=True)
+                    is_vision=True,
+                    auxiliary_task=task or "vision")
                 if rpc_client is not None:
                     logger.info(
                         "Vision auto-detect: using main provider %s (%s)",
@@ -5550,20 +5580,23 @@ def resolve_vision_provider_client(
                 api_key=resolved_api_key or None,
                 api_mode="chat_completions",
                 is_vision=True,
+                auxiliary_task=task or "vision",
             )
             if client is not None:
                 return _finalize(requested, client, final_model)
         # Fallback: try without explicit base_url (old behavior)
         client, final_model = _get_cached_client(requested, resolved_model, async_mode,
                                                  api_mode=resolved_api_mode,
-                                                 is_vision=True)
+                                                 is_vision=True,
+                                                 auxiliary_task=task or "vision")
         if client is None:
             return requested, None, None
         return requested, client, final_model
 
     client, final_model = _get_cached_client(requested, resolved_model, async_mode,
                                              api_mode=resolved_api_mode,
-                                             is_vision=True)
+                                             is_vision=True,
+                                             auxiliary_task=task or "vision")
     if client is None:
         return requested, None, None
     return requested, client, final_model
@@ -5641,13 +5674,15 @@ def _client_cache_key(
     is_vision: bool = False,
     task: Optional[str] = None,
     model: Optional[str] = None,
+    auxiliary_task: Optional[str] = None,
 ) -> tuple:
+    auxiliary_task = auxiliary_task if auxiliary_task is not None else task
     runtime = _normalize_main_runtime(main_runtime)
     runtime_key = tuple(runtime.get(field, "") for field in _MAIN_RUNTIME_FIELDS) if provider == "auto" else ()
     # `auto` can now resolve through task-specific or main fallback policy,
     # so the task participates in the cache key. Non-auto providers keep the
     # old cache shape because the explicit provider/model tuple is sufficient.
-    task_key = (task or "") if provider == "auto" else ""
+    task_key = (auxiliary_task or "") if provider == "auto" else ""
     pool_hint = _pool_cache_hint(provider, main_runtime=main_runtime)
     # The model MUST participate in the key. Two concurrent auxiliary calls to
     # the SAME provider/base_url/key but DIFFERENT models (e.g. a MoA reference
@@ -5659,7 +5694,20 @@ def _client_cache_key(
     # double-advisor "Connection error" collapse). Keying on model gives each
     # model its own client, so concurrent fan-out calls never cross-close.
     model_key = model or ""
-    return (provider, async_mode, base_url or "", api_key or "", api_mode or "", runtime_key, is_vision, task_key, pool_hint, model_key)
+    session_key = _claude_cli_aux_session_key(auxiliary_task) if auxiliary_task else ""
+    return (
+        provider,
+        async_mode,
+        base_url or "",
+        api_key or "",
+        api_mode or "",
+        runtime_key,
+        is_vision,
+        task_key,
+        pool_hint,
+        model_key,
+        session_key,
+    )
 
 
 def _store_cached_client(cache_key: tuple, client: Any, default_model: Optional[str], *, bound_loop: Any = None) -> None:
@@ -5854,6 +5902,7 @@ def _get_cached_client(
     main_runtime: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
     task: Optional[str] = None,
+    auxiliary_task: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Get or create a cached client for the given provider.
 
@@ -5882,6 +5931,7 @@ def _get_cached_client(
             current_loop = _aio.get_event_loop()
         except RuntimeError:
             pass
+    auxiliary_task = auxiliary_task if auxiliary_task is not None else task
     runtime = _normalize_main_runtime(main_runtime)
     cache_key = _client_cache_key(
         provider,
@@ -5893,6 +5943,7 @@ def _get_cached_client(
         is_vision=is_vision,
         task=task,
         model=model,
+        auxiliary_task=auxiliary_task,
     )
     with _client_cache_lock:
         if cache_key in _client_cache:
@@ -5937,7 +5988,7 @@ def _get_cached_client(
         api_mode=api_mode,
         main_runtime=runtime,
         is_vision=is_vision,
-        task=task,
+        auxiliary_task=auxiliary_task,
     )
     if client is not None:
         # For async clients, remember which loop they were created on so we
@@ -6562,6 +6613,7 @@ def call_llm(
             base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key,
             async_mode=False,
+            task=task,
         )
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning(
@@ -6572,6 +6624,7 @@ def call_llm(
                 provider="auto",
                 model=resolved_model,
                 async_mode=False,
+                task=task,
             )
         if client is None:
             raise RuntimeError(
@@ -6587,6 +6640,7 @@ def call_llm(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            auxiliary_task=task,
         )
         if client is None:
             # When the user explicitly chose a non-OpenRouter provider but no
@@ -6616,7 +6670,12 @@ def call_llm(
             if client is None and not resolved_base_url:
                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
                             task or "call", resolved_provider)
-                client, final_model = _get_cached_client("auto", main_runtime=main_runtime, task=task)
+                client, final_model = _get_cached_client(
+                    "auto",
+                    main_runtime=main_runtime,
+                    task=task,
+                    auxiliary_task=task,
+                )
         if client is None:
             raise RuntimeError(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "
@@ -7179,6 +7238,7 @@ async def async_call_llm(
             base_url=resolved_base_url or base_url,
             api_key=resolved_api_key or api_key,
             async_mode=True,
+            task=task,
         )
         if client is None and resolved_provider != "auto" and not resolved_base_url:
             logger.warning(
@@ -7189,6 +7249,7 @@ async def async_call_llm(
                 provider="auto",
                 model=resolved_model,
                 async_mode=True,
+                task=task,
             )
         if client is None:
             raise RuntimeError(
@@ -7204,6 +7265,7 @@ async def async_call_llm(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            auxiliary_task=task,
         )
         if client is None:
             _explicit = (resolved_provider or "").strip().lower()
@@ -7225,7 +7287,13 @@ async def async_call_llm(
             if client is None and not resolved_base_url:
                 logger.info("Auxiliary %s: provider %s unavailable, trying auto-detection chain",
                             task or "call", resolved_provider)
-                client, final_model = _get_cached_client("auto", async_mode=True, main_runtime=main_runtime, task=task)
+                client, final_model = _get_cached_client(
+                    "auto",
+                    async_mode=True,
+                    main_runtime=main_runtime,
+                    task=task,
+                    auxiliary_task=task,
+                )
         if client is None:
             raise RuntimeError(
                 f"No LLM provider configured for task={task} provider={resolved_provider}. "

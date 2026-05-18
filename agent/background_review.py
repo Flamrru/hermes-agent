@@ -618,6 +618,7 @@ def _run_review_in_thread(
     agent: Any,
     messages_snapshot: List[Dict],
     prompt: str,
+    review_gateway_session_key: Optional[str] = None,
 ) -> None:
     """Worker function executed in the background-review daemon thread.
 
@@ -710,6 +711,7 @@ def _run_review_in_thread(
                 parent_session_id=agent.session_id,
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+                gateway_session_key=review_gateway_session_key,
                 skip_memory=True,
                 **_fork_kwargs,
             )
@@ -957,13 +959,28 @@ def spawn_background_review_thread(
     # that set agent._MEMORY_REVIEW_PROMPT etc. directly keep working).
     if review_memory and review_skills:
         prompt = getattr(agent, "_COMBINED_REVIEW_PROMPT", _COMBINED_REVIEW_PROMPT)
+        review_slot = "memory_skills"
     elif review_memory:
         prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
+        review_slot = "memory"
     else:
         prompt = getattr(agent, "_SKILL_REVIEW_PROMPT", _SKILL_REVIEW_PROMPT)
+        review_slot = "skills"
+
+    review_session_key_base = (
+        getattr(agent, "_gateway_session_key", None)
+        or getattr(agent, "session_id", None)
+        or "background-review"
+    )
+    review_gateway_session_key = f"{review_session_key_base}:background_review:{review_slot}"
 
     def _target() -> None:
-        _run_review_in_thread(agent, messages_snapshot, prompt)
+        _run_review_in_thread(
+            agent,
+            messages_snapshot,
+            prompt,
+            review_gateway_session_key,
+        )
 
     return _target, prompt
 

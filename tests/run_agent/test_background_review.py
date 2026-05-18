@@ -21,6 +21,7 @@ def _bare_agent() -> AIAgent:
     agent._memory_enabled = True
     agent._user_profile_enabled = False
     agent._cached_system_prompt = "test-cached-system-prompt"
+    agent._gateway_session_key = "agent:main:telegram:dm:123"
     import datetime as _dt
     agent.session_start = _dt.datetime(2026, 1, 1, 12, 0, 0)
     agent._MEMORY_REVIEW_PROMPT = "review memory"
@@ -192,6 +193,77 @@ def test_background_review_summarizer_receives_captured_messages_after_close(mon
     assert captured["review_messages"] == [review_tool_message]
     assert captured["prior_snapshot"] == messages_snapshot
     assert captured["notification_mode"] == "on"
+
+
+def test_background_review_uses_task_scoped_gateway_session_key(monkeypatch):
+    events = []
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            events.append(("init", kwargs))
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            events.append(("run_conversation", kwargs))
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    init_kwargs = events[0][1]
+    assert init_kwargs["gateway_session_key"] == (
+        "agent:main:telegram:dm:123:background_review:memory"
+    )
+
+
+def test_background_review_session_key_falls_back_to_parent_session_id(monkeypatch):
+    events = []
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            events.append(("init", kwargs))
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+    agent._gateway_session_key = ""
+    agent.session_id = "parent-session"
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=False,
+        review_skills=True,
+    )
+
+    init_kwargs = events[0][1]
+    assert init_kwargs["gateway_session_key"] == (
+        "parent-session:background_review:skills"
+    )
 
 
 def test_background_review_installs_auto_deny_approval_callback(monkeypatch):

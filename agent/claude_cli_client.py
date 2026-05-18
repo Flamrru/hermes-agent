@@ -78,6 +78,8 @@ class ClaudeCLIClient:
         command: str | None = None,
         args: list[str] | None = None,
         cwd: str | None = None,
+        session_key: str | None = None,
+        task_id: str | None = None,
         **_: Any,
     ):
         self.api_key = api_key or "claude-cli"
@@ -92,7 +94,8 @@ class ClaudeCLIClient:
             command=self._command,
             args=list(self._args),
             cwd=self._cwd,
-            session_key=f"legacy-openai-facade:{self._cwd}",
+            session_key=session_key or f"legacy-openai-facade:{self._cwd}",
+            task_id=task_id,
         )
 
     def close(self) -> None:

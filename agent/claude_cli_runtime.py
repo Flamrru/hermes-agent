@@ -11,14 +11,19 @@ import hashlib
 import json
 import logging
 import os
+import base64
+import binascii
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable
+from urllib.parse import unquote, urlparse
 
 from hermes_constants import get_hermes_home
 
@@ -36,6 +41,15 @@ _ENV_CLEAR_PREFIXES = (
     "CLAUDE_CODE_",
     "OTEL_",
 )
+_ENV_CLEAR_EXACT = {
+    "CLAUDE_CONFIG_DIR",
+}
+
+_CLI_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_CLI_SESSION_LOCKS_GUARD = threading.Lock()
+_IMAGE_DIR_NAME = ".hermes-claude-cli-images"
+_DATA_IMAGE_PREFIX = "data:image/"
+_DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 def _json_dumps_stable(value: Any) -> str:
@@ -88,12 +102,16 @@ def resolve_claude_cli_args() -> list[str]:
 def build_claude_cli_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key in list(env.keys()):
-        if any(key.startswith(prefix) for prefix in _ENV_CLEAR_PREFIXES):
+        if key in _ENV_CLEAR_EXACT or any(key.startswith(prefix) for prefix in _ENV_CLEAR_PREFIXES):
             env.pop(key, None)
     env.pop("ANTHROPIC_API_KEY", None)
+    env.pop("ANTHROPIC_API_TOKEN", None)
     env.pop("ANTHROPIC_AUTH_TOKEN", None)
     env.pop("ANTHROPIC_BASE_URL", None)
+    env.pop("ANTHROPIC_CUSTOM_HEADERS", None)
     env.pop("ANTHROPIC_OAUTH_TOKEN", None)
+    env.pop("ANTHROPIC_UNIX_SOCKET", None)
+    env.pop("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", None)
     if extra:
         env.update({k: v for k, v in extra.items() if v is not None})
     return env
@@ -130,32 +148,171 @@ def _timeout_seconds(timeout: Any) -> float:
     return max(numeric) if numeric else _DEFAULT_TIMEOUT_SECONDS
 
 
-def _content_to_text(content: Any) -> str:
+def _image_suffix_for_mime(mime: str) -> str:
+    return {
+        "image/png": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/bmp": ".bmp",
+        "image/heic": ".heic",
+        "image/heif": ".heif",
+    }.get(str(mime or "").lower(), ".img")
+
+
+def _parse_data_image_url(url: str) -> tuple[str, str] | None:
+    header, sep, data = str(url or "").partition(",")
+    if not sep or not header.startswith("data:"):
+        return None
+    mime = header[len("data:"):].split(";", 1)[0].strip().lower()
+    if not mime.startswith("image/"):
+        return None
+    return mime, data
+
+
+def _file_url_to_path(url: str) -> str | None:
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme != "file":
+        return None
+    return unquote(parsed.path or "")
+
+
+def _image_ref_from_content_part(item: dict[str, Any]) -> Any:
+    image_value = item.get("image_url")
+    if isinstance(image_value, dict):
+        image_value = image_value.get("url")
+    if image_value:
+        return image_value
+
+    source = item.get("source")
+    if isinstance(source, dict):
+        if source.get("type") == "base64" and source.get("data"):
+            return {
+                "base64": source.get("data"),
+                "mime": source.get("media_type") or source.get("mime_type") or "image/png",
+            }
+        if source.get("url"):
+            return source.get("url")
+
+    return item.get("url") or item.get("path")
+
+
+class _ClaudeCliImageHydrator:
+    """Materialize structured image parts into stable files for Claude CLI.
+
+    Claude Code CLI does not expose a stable API-compatible image block surface.
+    The least lossy transport that matches OpenClaw's current strategy is to
+    write base64 image bytes to a content-addressed workspace file and refer to
+    that file with an @-prefixed path in the text prompt.
+    """
+
+    def __init__(self, workspace_dir: str):
+        self.workspace_dir = Path(workspace_dir).resolve()
+        self.root = self.workspace_dir / _IMAGE_DIR_NAME
+        self.paths: list[Path] = []
+
+    def prompt_ref_for(self, ref: Any) -> str:
+        if isinstance(ref, dict) and ref.get("base64"):
+            return self._write_base64(str(ref.get("base64") or ""), str(ref.get("mime") or "image/png"))
+
+        value = str(ref or "").strip()
+        if not value:
+            return "[image: missing source]"
+
+        if value.startswith(_DATA_IMAGE_PREFIX):
+            parsed = _parse_data_image_url(value)
+            if parsed is None:
+                raise ValueError("Claude CLI image payload is not a valid data:image URL")
+            mime, data = parsed
+            return self._write_base64(data, mime)
+
+        file_path = _file_url_to_path(value) if value.startswith("file:") else value
+        if file_path:
+            path = Path(file_path).expanduser()
+            if path.exists():
+                resolved = str(path.resolve())
+                self.paths.append(Path(resolved))
+                return f"@{resolved}"
+
+        # Remote URLs are intentionally kept small. They are not equivalent to
+        # native image input, but they are safe and do not burn base64 tokens.
+        return f"[image URL: {value}]"
+
+    def _write_base64(self, data: str, mime: str) -> str:
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Claude CLI image payload contains invalid base64") from exc
+        max_bytes = _max_cli_image_bytes()
+        if len(raw) > max_bytes:
+            raise ValueError(
+                f"Claude CLI image payload is {len(raw)} bytes, exceeding "
+                f"HERMES_CLAUDE_CLI_MAX_IMAGE_BYTES={max_bytes}"
+            )
+        digest = hashlib.sha256(
+            (mime or "image/png").encode("utf-8") + b"\0" + raw
+        ).hexdigest()
+        suffix = _image_suffix_for_mime(mime)
+        self.root.mkdir(parents=True, exist_ok=True)
+        path = self.root / f"{digest}{suffix}"
+        if not path.exists():
+            path.write_bytes(raw)
+        self.paths.append(path)
+        return f"@{path}"
+
+
+def _max_cli_image_bytes() -> int:
+    raw = os.getenv("HERMES_CLAUDE_CLI_MAX_IMAGE_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_IMAGE_BYTES
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return _DEFAULT_MAX_IMAGE_BYTES
+
+
+def _content_to_text(content: Any, image_hydrator: _ClaudeCliImageHydrator | None = None) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
+        if _DATA_IMAGE_PREFIX in content:
+            raise ValueError("Claude CLI prompt text contains a raw data:image payload")
         return content
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
             if isinstance(item, str):
+                if _DATA_IMAGE_PREFIX in item:
+                    raise ValueError("Claude CLI prompt text contains a raw data:image payload")
                 parts.append(item)
             elif isinstance(item, dict):
                 if item.get("type") in {"text", "input_text"}:
-                    parts.append(str(item.get("text", "")))
+                    text = str(item.get("text", ""))
+                    if _DATA_IMAGE_PREFIX in text:
+                        raise ValueError("Claude CLI prompt text contains a raw data:image payload")
+                    parts.append(text)
                 elif item.get("type") in {"image_url", "input_image", "image"}:
-                    url = item.get("image_url")
-                    if isinstance(url, dict):
-                        url = url.get("url")
-                    url = url or item.get("url") or item.get("path") or item.get("source")
-                    parts.append(f"[image: {url}]")
+                    ref = _image_ref_from_content_part(item)
+                    if image_hydrator is None:
+                        raise ValueError("Claude CLI image payload requires an image hydrator")
+                    parts.append(image_hydrator.prompt_ref_for(ref))
                 else:
-                    parts.append(_json_dumps_stable(item))
+                    text = _json_dumps_stable(item)
+                    if _DATA_IMAGE_PREFIX in text:
+                        raise ValueError("Claude CLI prompt text contains a raw data:image payload")
+                    parts.append(text)
         return "\n".join(p for p in parts if p)
-    return str(content)
+    text = str(content)
+    if _DATA_IMAGE_PREFIX in text:
+        raise ValueError("Claude CLI prompt text contains a raw data:image payload")
+    return text
 
 
-def _messages_to_prompt(messages: Iterable[dict[str, Any]]) -> str:
+def _messages_to_prompt(
+    messages: Iterable[dict[str, Any]],
+    image_hydrator: _ClaudeCliImageHydrator | None = None,
+) -> str:
     chunks: list[str] = []
     for msg in messages:
         if not isinstance(msg, dict):
@@ -163,7 +320,7 @@ def _messages_to_prompt(messages: Iterable[dict[str, Any]]) -> str:
         role = str(msg.get("role") or "user").strip() or "user"
         if role == "system":
             continue
-        content = _content_to_text(msg.get("content")).strip()
+        content = _content_to_text(msg.get("content"), image_hydrator=image_hydrator).strip()
         if not content:
             continue
         if role == "assistant":
@@ -220,6 +377,24 @@ def _session_key_hash(value: str) -> str:
     return _sha256_text(value)[:24]
 
 
+def _stable_tool_names(tool_names: Iterable[str]) -> list[str]:
+    return sorted({str(name) for name in tool_names if isinstance(name, str) and name})
+
+
+def _short_hash(value: Any) -> str:
+    text = str(value or "")
+    return text[:12] if text else ""
+
+
+def _session_lock(key: str) -> threading.Lock:
+    with _CLI_SESSION_LOCKS_GUARD:
+        lock = _CLI_SESSION_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CLI_SESSION_LOCKS[key] = lock
+        return lock
+
+
 class ClaudeCliRuntime:
     """Execute one Hermes model turn through the local Claude Code CLI."""
 
@@ -241,7 +416,7 @@ class ClaudeCliRuntime:
         self.session_key = _session_key_hash(raw_key)
         self.hermes_session_id = session_id or ""
         self.task_id = task_id or self.session_key
-        self.enabled_tools = list(enabled_tools or [])
+        self.enabled_tools = _stable_tool_names(enabled_tools or [])
         self._session_file = get_hermes_home() / _SESSION_FILE_NAME
 
     def complete(
@@ -261,9 +436,9 @@ class ClaudeCliRuntime:
     ) -> Any:
         del tool_choice, max_tokens, reasoning_config, request_overrides
         request_messages = list(messages or [])
-        tool_names = self.enabled_tools or [
+        tool_names = self.enabled_tools or _stable_tool_names(
             name for name in (_tool_name(t) for t in (tools or [])) if name
-        ]
+        )
         context_hash = self._context_hash(model=model, messages=request_messages, tools=tools)
         binding = self._load_binding()
         sent_count = int(binding.get("sent_message_count") or 0) if binding else 0
@@ -272,30 +447,53 @@ class ClaudeCliRuntime:
             if sent_count and sent_count <= len(request_messages)
             else ""
         )
+        fresh_reason = self._fresh_reason(
+            binding=binding,
+            context_hash=context_hash,
+            prefix_hash=prefix_hash,
+            sent_count=sent_count,
+            message_count=len(request_messages),
+        )
+        binding_session_id = str(binding.get("session_id") or "") if binding else ""
+        context_changed = bool(binding and binding.get("context_hash") != context_hash)
+        prefix_changed = bool(binding and binding.get("prefix_hash") != prefix_hash)
         can_resume = bool(
             binding
-            and binding.get("session_id")
-            and binding.get("context_hash") == context_hash
-            and binding.get("prefix_hash") == prefix_hash
+            and binding_session_id
             and len(request_messages) > sent_count
         )
         if can_resume:
             prompt_messages = self._trim_resume_delta(request_messages[sent_count:])
-            resume_session_id = str(binding.get("session_id") or "")
+            resume_session_id = binding_session_id
+            fresh_session_id = None
             system_text = ""
         else:
             prompt_messages = request_messages
             resume_session_id = None
+            fresh_session_id = str(uuid.uuid4())
             system_text = _system_prompt_text(request_messages)
 
-        prompt_text = _messages_to_prompt(prompt_messages)
+        image_hydrator = _ClaudeCliImageHydrator(self.cwd)
+        prompt_text = _messages_to_prompt(prompt_messages, image_hydrator=image_hydrator)
         if not prompt_text:
             prompt_text = "Continue."
+        if _DATA_IMAGE_PREFIX in prompt_text:
+            raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
 
         normalized_model = _normalize_claude_cli_model(model)
+        binding_jsonl_bytes, binding_jsonl_mtime = (
+            self._session_jsonl_stats(str(binding.get("session_id") or ""))
+            if binding
+            else (None, None)
+        )
         logger.info(
             "Claude CLI runtime request: mode=%s model=%s messages=%d "
-            "delta_messages=%d prompt_chars=%d tools=%d session_key=%s resume=%s",
+            "delta_messages=%d prompt_chars=%d tools=%d session_key=%s "
+            "hermes_session_id=%s task_id=%s resume=%s fresh_reason=%s "
+            "binding_session_id=%s sent_messages=%d context_hash=%s "
+            "binding_context_hash=%s prefix_hash=%s binding_prefix_hash=%s "
+            "context_changed=%s prefix_changed=%s requested_session_id=%s "
+            "session_jsonl_bytes=%s session_jsonl_mtime=%s cli_images=%d",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -303,7 +501,22 @@ class ClaudeCliRuntime:
             len(prompt_text),
             len(tool_names),
             self.session_key,
+            self.hermes_session_id,
+            self.task_id,
             bool(resume_session_id),
+            "" if can_resume else fresh_reason,
+            binding_session_id,
+            sent_count,
+            _short_hash(context_hash),
+            _short_hash(binding.get("context_hash")) if binding else "",
+            _short_hash(prefix_hash),
+            _short_hash(binding.get("prefix_hash")) if binding else "",
+            context_changed,
+            prefix_changed,
+            fresh_session_id or "",
+            binding_jsonl_bytes,
+            binding_jsonl_mtime,
+            len(image_hydrator.paths),
         )
         output, session_id = self._run_prompt(
             prompt_text,
@@ -311,6 +524,7 @@ class ClaudeCliRuntime:
             system_text=system_text,
             timeout_seconds=_timeout_seconds(timeout),
             resume_session_id=resume_session_id,
+            fresh_session_id=fresh_session_id,
             tool_names=tool_names,
             user_task=user_task,
             stream_callback=stream_callback,
@@ -327,16 +541,62 @@ class ClaudeCliRuntime:
                 }
             )
         usage = output.get("usage") if isinstance(output, dict) else {}
+        response_jsonl_bytes, response_jsonl_mtime = self._session_jsonl_stats(session_id or "")
         logger.info(
-            "Claude CLI runtime response: session_id=%s input_tokens=%s "
-            "output_tokens=%s cache_read=%s cache_write=%s",
+            "Claude CLI runtime response: session_id=%s prompt_tokens=%s "
+            "completion_tokens=%s cached_tokens=%s cache_write_tokens=%s "
+            "session_jsonl_bytes=%s session_jsonl_mtime=%s",
             session_id or "",
-            usage.get("input_tokens") if isinstance(usage, dict) else None,
-            usage.get("output_tokens") if isinstance(usage, dict) else None,
-            usage.get("cache_read_input_tokens") if isinstance(usage, dict) else None,
-            usage.get("cache_creation_input_tokens") if isinstance(usage, dict) else None,
+            usage.get("prompt_tokens") if isinstance(usage, dict) else None,
+            usage.get("completion_tokens") if isinstance(usage, dict) else None,
+            usage.get("cached_tokens") if isinstance(usage, dict) else None,
+            usage.get("cache_write_tokens") if isinstance(usage, dict) else None,
+            response_jsonl_bytes,
+            response_jsonl_mtime,
         )
         return self._to_openai_response(output, model=model)
+
+    def _fresh_reason(
+        self,
+        *,
+        binding: dict[str, Any],
+        context_hash: str,
+        prefix_hash: str,
+        sent_count: int,
+        message_count: int,
+    ) -> str:
+        if not binding:
+            return "no_binding"
+        if not binding.get("session_id"):
+            return "binding_missing_session_id"
+        if sent_count > message_count:
+            return "history_shorter_than_binding"
+        if message_count <= sent_count:
+            return "no_new_messages"
+        if binding.get("context_hash") != context_hash:
+            return "context_hash_mismatch"
+        if binding.get("prefix_hash") != prefix_hash:
+            return "prefix_hash_mismatch"
+        return "unknown"
+
+    def _session_jsonl_stats(self, session_id: str) -> tuple[int | None, int | None]:
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None, None
+        try:
+            projects_dir = Path.home() / ".claude" / "projects"
+            if not projects_dir.exists():
+                return None, None
+            candidates = list(projects_dir.glob(f"**/{session_id}.jsonl"))
+            if not candidates:
+                candidates = list(projects_dir.glob(f"**/*{session_id}*.jsonl"))
+            if not candidates:
+                return None, None
+            newest = max(candidates, key=lambda p: p.stat().st_mtime)
+            stat = newest.stat()
+            return int(stat.st_size), int(stat.st_mtime)
+        except Exception:
+            return None, None
 
     def _context_hash(
         self,
@@ -398,6 +658,7 @@ class ClaudeCliRuntime:
         system_text: str,
         timeout_seconds: float,
         resume_session_id: str | None,
+        fresh_session_id: str | None,
         tool_names: list[str],
         user_task: str | None,
         stream_callback: Any,
@@ -415,19 +676,22 @@ class ClaudeCliRuntime:
                 mcp_config=mcp_config,
                 system_file=system_file,
                 resume_session_id=resume_session_id,
-                prompt_text=prompt_text,
+                fresh_session_id=fresh_session_id,
             )
             try:
-                proc = subprocess.run(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd=self.cwd,
-                    env=build_claude_cli_subprocess_env(),
-                    timeout=timeout_seconds,
-                    check=False,
-                )
+                lock_key = resume_session_id or fresh_session_id or self.session_key
+                with _session_lock(lock_key):
+                    proc = subprocess.run(
+                        command,
+                        input=prompt_text,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        cwd=self.cwd,
+                        env=build_claude_cli_subprocess_env(),
+                        timeout=timeout_seconds,
+                        check=False,
+                    )
             except FileNotFoundError as exc:
                 raise RuntimeError(
                     f"Could not start Claude CLI command '{self.command}'. "
@@ -440,7 +704,7 @@ class ClaudeCliRuntime:
             raise RuntimeError(f"Claude CLI request failed: {detail}")
         if output.get("is_error"):
             raise RuntimeError(f"Claude CLI request failed: {output.get('result') or 'unknown error'}")
-        return output, output.get("session_id")
+        return output, output.get("session_id") or resume_session_id or fresh_session_id
 
     def _write_mcp_config(
         self,
@@ -452,7 +716,7 @@ class ClaudeCliRuntime:
         server_path = Path(__file__).resolve().parents[1] / "mcp_tools_serve.py"
         env = {
             "HERMES_HOME": os.environ.get("HERMES_HOME", str(get_hermes_home())),
-            "HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS": json.dumps(tool_names),
+            "HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS": json.dumps(_stable_tool_names(tool_names)),
             "HERMES_CLAUDE_CLI_MCP_SESSION_ID": self.hermes_session_id,
             "HERMES_CLAUDE_CLI_MCP_TASK_ID": self.task_id,
             "HERMES_CLAUDE_CLI_MCP_USER_TASK": user_task or "",
@@ -467,7 +731,7 @@ class ClaudeCliRuntime:
             }
         }
         path = tmp_path / "mcp.json"
-        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True), encoding="utf-8")
         return path
 
     def _build_command(
@@ -477,7 +741,7 @@ class ClaudeCliRuntime:
         mcp_config: Path,
         system_file: Path | None,
         resume_session_id: str | None,
-        prompt_text: str,
+        fresh_session_id: str | None,
     ) -> list[str]:
         command = [self.command, *self.args]
         command = self._ensure_flag_value(command, "--output-format", "stream-json")
@@ -494,9 +758,10 @@ class ClaudeCliRuntime:
             command = self._ensure_flag_value(command, "--append-system-prompt-file", str(system_file))
         if resume_session_id:
             command = self._ensure_flag_value(command, "--resume", resume_session_id)
+        elif fresh_session_id:
+            command = self._ensure_flag_value(command, "--session-id", fresh_session_id)
         if "-p" not in command and "--print" not in command:
             command.append("-p")
-        command.append(prompt_text)
         return command
 
     def _has_flag(self, command: list[str], flag: str) -> bool:

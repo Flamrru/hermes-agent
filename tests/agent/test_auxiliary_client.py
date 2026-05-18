@@ -61,22 +61,19 @@ class _FakeAnthropicStream:
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     """Strip provider env vars so each test starts clean."""
+    import agent.auxiliary_client as aux
+
+    aux._reset_aux_unhealthy_cache()
+    aux.clear_runtime_main()
     for key in (
         "OPENROUTER_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY",
         "OPENAI_MODEL", "LLM_MODEL", "NOUS_INFERENCE_BASE_URL",
         "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
-    # Module-level unhealthy cache (10-min TTL) leaks between tests;
-    # earlier tests that call _mark_provider_unhealthy() poison the
-    # cache for later ones, causing _resolve_auto to skip providers
-    # that the test patched to return valid clients.
-    import agent.auxiliary_client as _aux_mod
-    _aux_mod._aux_unhealthy_until.clear()
-    _aux_mod._aux_unhealthy_logged_at.clear()
     yield
-    _aux_mod._aux_unhealthy_until.clear()
-    _aux_mod._aux_unhealthy_logged_at.clear()
+    aux.clear_runtime_main()
+    aux._reset_aux_unhealthy_cache()
 
 
 @pytest.fixture
@@ -950,9 +947,13 @@ class TestExpiredCodexFallback:
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key")
 
-        with patch("agent.auxiliary_client.OpenAI") as mock_openai:
+        with patch("agent.auxiliary_client.OpenAI") as mock_openai, \
+             patch("agent.auxiliary_client._select_pool_entry", return_value=(False, None)), \
+             patch("agent.auxiliary_client._read_main_provider", return_value=""), \
+             patch("agent.auxiliary_client._read_main_model", return_value=""):
             mock_openai.return_value = MagicMock()
-            from agent.auxiliary_client import _resolve_auto
+            from agent.auxiliary_client import _reset_aux_unhealthy_cache, _resolve_auto
+            _reset_aux_unhealthy_cache()
             client, model = _resolve_auto()
             assert client is not None
             # OpenRouter is 1st in chain, should win
@@ -1991,12 +1992,11 @@ class TestTryPaymentFallback:
         Without this cleanup the fallback chain skips providers we've patched
         to return valid clients — the patched function is never called.
         """
-        from agent.auxiliary_client import _aux_unhealthy_until, _aux_unhealthy_logged_at
-        _aux_unhealthy_until.clear()
-        _aux_unhealthy_logged_at.clear()
+        import agent.auxiliary_client as aux
+
+        aux._reset_aux_unhealthy_cache()
         yield
-        _aux_unhealthy_until.clear()
-        _aux_unhealthy_logged_at.clear()
+        aux._reset_aux_unhealthy_cache()
 
     def test_skips_failed_provider(self):
         mock_client = MagicMock()
@@ -3419,6 +3419,29 @@ class TestAnthropicCompatImageConversion:
         assert result[0]["content"][1]["type"] == "video"
 
 
+class TestClaudeCliAuxiliarySessions:
+    def test_claude_cli_auxiliary_clients_are_task_scoped(self, monkeypatch):
+        import agent.auxiliary_client as aux
+
+        aux._client_cache.clear()
+        monkeypatch.setattr(aux, "_read_main_provider", lambda: "anthropic")
+        monkeypatch.setattr(aux, "_read_main_model", lambda: "claude-opus-4-7")
+        monkeypatch.setattr(aux, "_read_main_api_mode", lambda: "claude_cli")
+
+        provider, vision_client, vision_model = aux.resolve_vision_provider_client(task="vision")
+        title_client, title_model = aux._get_cached_client(
+            "auto",
+            auxiliary_task="title_generation",
+        )
+
+        assert provider == "anthropic"
+        assert vision_model == "claude-opus-4-7"
+        assert title_model == "claude-opus-4-7"
+        assert vision_client._runtime.task_id == "auxiliary:vision"
+        assert title_client._runtime.task_id == "auxiliary:title_generation"
+        assert vision_client._runtime.session_key != title_client._runtime.session_key
+
+
 class _AuxAuth401(Exception):
     status_code = 401
 
@@ -3623,8 +3646,10 @@ class TestAuxiliaryAuthRefreshRetry:
         mock_refresh.assert_called_once_with("openai-codex")
 
     def test_refresh_provider_credentials_force_refreshes_anthropic_oauth_and_evicts_cache(self, monkeypatch):
+        from agent.auxiliary_client import _client_cache_key
+
         stale_client = MagicMock()
-        cache_key = ("anthropic", False, None, None, None)
+        cache_key = _client_cache_key("anthropic", async_mode=False)
 
         monkeypatch.setenv("ANTHROPIC_TOKEN", "")
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
@@ -4610,7 +4635,7 @@ class TestAuxiliaryClientPoisonedCacheEviction:
         """The timeout closer evicts the cache entry that wraps the closed client."""
         from agent.auxiliary_client import (
             _client_cache, _client_cache_lock,
-            _CodexCompletionsAdapter, CodexAuxiliaryClient,
+            _client_cache_key, _CodexCompletionsAdapter, CodexAuxiliaryClient,
         )
 
         class _SlowAliveCreateStream:
@@ -4634,7 +4659,7 @@ class TestAuxiliaryClientPoisonedCacheEviction:
 
         fake_real = FakeClient()
         wrapper = CodexAuxiliaryClient(fake_real, "gpt-5.5")
-        cache_key = ("openai-codex", False, None, None, None)
+        cache_key = _client_cache_key("openai-codex", async_mode=False)
         with _client_cache_lock:
             _client_cache.clear()
             _client_cache[cache_key] = (wrapper, "gpt-5.5", None)
@@ -4664,13 +4689,13 @@ class TestAuxiliaryClientPoisonedCacheEviction:
         a real network call.  The contract under test is cache eviction,
         not the fallback gate.
         """
-        from agent.auxiliary_client import _client_cache, _client_cache_lock
+        from agent.auxiliary_client import _client_cache, _client_cache_lock, _client_cache_key
 
         poisoned = MagicMock(name="poisoned_client")
         poisoned.base_url = "https://chatgpt.com/backend-api/codex"
         poisoned.chat.completions.create.side_effect = ConnectionError("transport closed")
 
-        cache_key = ("openai-codex", False, None, None, None)
+        cache_key = _client_cache_key("openai-codex", async_mode=False)
         with _client_cache_lock:
             _client_cache.clear()
             _client_cache[cache_key] = (poisoned, "gpt-5.5", None)
@@ -4700,13 +4725,13 @@ class TestAuxiliaryClientPoisonedCacheEviction:
 
     @pytest.mark.asyncio
     async def test_async_call_llm_evicts_on_connection_error_with_explicit_provider(self):
-        from agent.auxiliary_client import _client_cache, _client_cache_lock
+        from agent.auxiliary_client import _client_cache, _client_cache_lock, _client_cache_key
 
         poisoned = MagicMock(name="poisoned_async_client")
         poisoned.base_url = "https://chatgpt.com/backend-api/codex"
         poisoned.chat.completions.create = AsyncMock(side_effect=ConnectionError("transport closed"))
 
-        cache_key = ("openai-codex", True, None, None, None)
+        cache_key = _client_cache_key("openai-codex", async_mode=True)
         with _client_cache_lock:
             _client_cache.clear()
             _client_cache[cache_key] = (poisoned, "gpt-5.5", None)

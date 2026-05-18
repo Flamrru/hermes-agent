@@ -1020,6 +1020,13 @@ class TestBuildAssistantMessage:
 class TestAuxiliaryClientProviderPriority:
     """Verify auxiliary client resolution doesn't break for any provider."""
 
+    def setup_method(self):
+        import agent.auxiliary_client as aux
+
+        aux._reset_aux_unhealthy_cache()
+        aux.clear_runtime_main()
+        aux._client_cache.clear()
+
     def test_openrouter_always_wins(self, monkeypatch):
         monkeypatch.setenv("OPENROUTER_API_KEY", "or-key")
         from agent.auxiliary_client import get_text_auxiliary_client

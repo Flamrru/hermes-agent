@@ -32,6 +32,7 @@ test_durations.json
 .pytest-cache/
 tmp/
 temp_vision_images/
+.hermes-claude-cli-images/
 hermes-*/*
 examples/
 tests/quick_test_dataset.jsonl
