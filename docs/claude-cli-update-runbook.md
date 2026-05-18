@@ -89,7 +89,9 @@ Reasoning behavior:
 
 - Hermes `minimal` maps to Claude CLI `--effort low`.
 - Hermes `low`, `medium`, and `high` map directly.
-- Hermes `xhigh` maps to Claude CLI `--effort max`.
+- Hermes `max` maps directly to Claude CLI `--effort max`.
+- Hermes `xhigh` is kept as a compatibility alias and also maps to Claude CLI
+  `--effort max`.
 - Hermes `none` removes any configured `--effort` argument for that call, falling
   back to Claude CLI's default behavior.
 - Changing effort must not change message/session hashes or force full-history
@@ -187,7 +189,7 @@ cli_effort=high
 Then send:
 
 ```text
-/reasoning xhigh
+/reasoning max
 ```
 
 Expected logs on the next task:
@@ -195,6 +197,9 @@ Expected logs on the next task:
 ```text
 cli_effort=max
 ```
+
+`/reasoning xhigh` is still accepted as an older Hermes alias, but `max` is the
+Claude CLI/Opus name to prefer.
 
 Reset to cheaper default when done:
 

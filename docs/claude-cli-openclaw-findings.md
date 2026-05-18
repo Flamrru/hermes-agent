@@ -2409,11 +2409,14 @@ low     -> --effort low
 medium  -> --effort medium
 high    -> --effort high
 xhigh   -> --effort max
+max     -> --effort max
 none    -> remove configured --effort for that call
 ```
 
 - The effort level is passed only as a command argument, never injected into the
   prompt text.
+- For Claude CLI / Opus, prefer `/reasoning max`. Hermes `/reasoning xhigh`
+  remains accepted as a compatibility alias.
 - Effort is intentionally not part of the Claude CLI context/session hash, so
   switching effort does not force a full-history replay by itself.
 - Runtime request logs now include `cli_effort=<value>` for verification.

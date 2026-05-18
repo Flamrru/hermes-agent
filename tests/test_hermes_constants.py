@@ -460,6 +460,7 @@ class TestParseReasoningEffort:
             ("High", "high"),
             ("  low  ", "low"),
             ("\tXHIGH\n", "xhigh"),
+            ("MAX", "max"),
             ("None", False),
         ],
     )
