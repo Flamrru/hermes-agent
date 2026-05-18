@@ -57,6 +57,105 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert response.usage.prompt_tokens_details.cached_tokens == 6
 
 
+def test_runtime_translates_reasoning_effort_to_claude_cli_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["input"] = kwargs.get("input")
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "solve it"}],
+            tools=[],
+            reasoning_config={"enabled": True, "effort": "high"},
+        )
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--effort") + 1] == "high"
+    assert "--effort high" not in captured["input"]
+
+
+def test_runtime_maps_xhigh_reasoning_effort_to_claude_cli_max(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **_kwargs):
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "solve it"}],
+            tools=[],
+            reasoning_config={"enabled": True, "effort": "xhigh"},
+        )
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--effort") + 1] == "max"
+
+
+def test_runtime_disabled_reasoning_removes_claude_cli_effort_arg(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **_kwargs):
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=["--effort", "high", "--effort=medium"],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+    )
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "solve it"}],
+            tools=[],
+            reasoning_config={"enabled": False},
+        )
+
+    assert "--effort" not in captured["cmd"]
+
+
+def test_claude_cli_client_forwards_reasoning_config(tmp_path):
+    captured = {}
+    client = ClaudeCLIClient(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+
+    def fake_complete(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(choices=[])
+
+    client._runtime.complete = fake_complete
+    client.chat.completions.create(
+        model="sonnet",
+        messages=[{"role": "user", "content": "hello"}],
+        reasoning_config={"enabled": True, "effort": "high"},
+    )
+
+    assert captured["reasoning_config"] == {"enabled": True, "effort": "high"}
+
+
 def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}

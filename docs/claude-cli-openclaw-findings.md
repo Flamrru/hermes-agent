@@ -2390,6 +2390,52 @@ Conclusion:
   message.
 - This matches the intended session behavior.
 
+## 2026-05-18 - Hermes Patch: `/reasoning` Maps to Claude CLI `--effort`
+
+Problem:
+
+- Hermes already loads `agent.reasoning_effort` and gateway `/reasoning` session
+  overrides into `reasoning_config`.
+- The Claude CLI runtime accepted `reasoning_config` but discarded it, so Telegram
+  `/reasoning high` did not affect the actual Claude Code CLI process.
+
+Implemented:
+
+- Claude CLI runtime now translates Hermes reasoning effort into the CLI flag:
+
+```text
+minimal -> --effort low
+low     -> --effort low
+medium  -> --effort medium
+high    -> --effort high
+xhigh   -> --effort max
+none    -> remove configured --effort for that call
+```
+
+- The effort level is passed only as a command argument, never injected into the
+  prompt text.
+- Effort is intentionally not part of the Claude CLI context/session hash, so
+  switching effort does not force a full-history replay by itself.
+- Runtime request logs now include `cli_effort=<value>` for verification.
+- `ClaudeCLIClient` forwards `reasoning_config` into the runtime so auxiliary or
+  OpenAI-facade paths do not drop it.
+
+Validation:
+
+```text
+venv/bin/python -m py_compile agent/claude_cli_runtime.py agent/claude_cli_client.py
+venv/bin/python -m pytest -n0 tests/agent/test_claude_cli_runtime.py -q
+# 22 passed
+
+venv/bin/python -m pytest -n0 \
+  tests/agent/test_claude_cli_runtime.py \
+  tests/agent/test_auxiliary_client.py \
+  tests/gateway/test_reasoning_command.py \
+  tests/test_hermes_constants.py \
+  -q
+# 230 passed
+```
+
 ## Update Strategy for This Private Claude CLI Patch
 
 Goal:

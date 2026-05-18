@@ -50,6 +50,14 @@ _CLI_SESSION_LOCKS_GUARD = threading.Lock()
 _IMAGE_DIR_NAME = ".hermes-claude-cli-images"
 _DATA_IMAGE_PREFIX = "data:image/"
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_CLAUDE_CLI_EFFORT_MAP = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
 
 
 def _json_dumps_stable(value: Any) -> str:
@@ -71,6 +79,15 @@ def _normalize_claude_cli_model(model: str | None) -> str:
     if name.startswith("claude-"):
         return name.replace(".", "-")
     return name
+
+
+def _claude_cli_effort_from_reasoning_config(reasoning_config: dict[str, Any] | None) -> str | None:
+    if not isinstance(reasoning_config, dict):
+        return None
+    if reasoning_config.get("enabled") is False:
+        return ""
+    effort = str(reasoning_config.get("effort") or "").strip().lower()
+    return _CLAUDE_CLI_EFFORT_MAP.get(effort)
 
 
 def is_claude_cli_runtime_config(model_cfg: dict[str, Any] | None) -> bool:
@@ -434,7 +451,7 @@ class ClaudeCliRuntime:
         user_task: str | None = None,
         **_: Any,
     ) -> Any:
-        del tool_choice, max_tokens, reasoning_config, request_overrides
+        del tool_choice, max_tokens, request_overrides
         request_messages = list(messages or [])
         tool_names = self.enabled_tools or _stable_tool_names(
             name for name in (_tool_name(t) for t in (tools or [])) if name
@@ -481,6 +498,7 @@ class ClaudeCliRuntime:
             raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
 
         normalized_model = _normalize_claude_cli_model(model)
+        cli_effort = _claude_cli_effort_from_reasoning_config(reasoning_config)
         binding_jsonl_bytes, binding_jsonl_mtime = (
             self._session_jsonl_stats(str(binding.get("session_id") or ""))
             if binding
@@ -493,7 +511,8 @@ class ClaudeCliRuntime:
             "binding_session_id=%s sent_messages=%d context_hash=%s "
             "binding_context_hash=%s prefix_hash=%s binding_prefix_hash=%s "
             "context_changed=%s prefix_changed=%s requested_session_id=%s "
-            "session_jsonl_bytes=%s session_jsonl_mtime=%s cli_images=%d",
+            "session_jsonl_bytes=%s session_jsonl_mtime=%s cli_images=%d "
+            "cli_effort=%s",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -517,10 +536,12 @@ class ClaudeCliRuntime:
             binding_jsonl_bytes,
             binding_jsonl_mtime,
             len(image_hydrator.paths),
+            cli_effort if cli_effort is not None else "",
         )
         output, session_id = self._run_prompt(
             prompt_text,
             model=normalized_model,
+            effort=cli_effort,
             system_text=system_text,
             timeout_seconds=_timeout_seconds(timeout),
             resume_session_id=resume_session_id,
@@ -655,6 +676,7 @@ class ClaudeCliRuntime:
         prompt_text: str,
         *,
         model: str,
+        effort: str | None,
         system_text: str,
         timeout_seconds: float,
         resume_session_id: str | None,
@@ -673,6 +695,7 @@ class ClaudeCliRuntime:
 
             command = self._build_command(
                 model=model,
+                effort=effort,
                 mcp_config=mcp_config,
                 system_file=system_file,
                 resume_session_id=resume_session_id,
@@ -738,6 +761,7 @@ class ClaudeCliRuntime:
         self,
         *,
         model: str,
+        effort: str | None,
         mcp_config: Path,
         system_file: Path | None,
         resume_session_id: str | None,
@@ -749,6 +773,10 @@ class ClaudeCliRuntime:
         command = self._ensure_flag(command, "--verbose")
         command = self._ensure_flag_value(command, "--setting-sources", "user")
         command = self._ensure_flag_value(command, "--model", model)
+        if effort is not None:
+            command = self._remove_flag_value(command, "--effort")
+            if effort:
+                command = self._ensure_flag_value(command, "--effort", effort)
         command = self._ensure_flag_value(command, "--mcp-config", str(mcp_config))
         command = self._ensure_flag(command, "--strict-mcp-config")
         command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
@@ -781,6 +809,20 @@ class ClaudeCliRuntime:
                 command.append(value)
             return command
         command.extend([flag, value])
+        return command
+
+    def _remove_flag_value(self, command: list[str], flag: str) -> list[str]:
+        idx = 0
+        while idx < len(command):
+            item = command[idx]
+            if item == flag:
+                end = idx + 2 if idx + 1 < len(command) else idx + 1
+                del command[idx:end]
+                continue
+            if item.startswith(f"{flag}="):
+                del command[idx]
+                continue
+            idx += 1
         return command
 
     def _parse_cli_output(self, stdout: str, *, stream_callback: Any) -> dict[str, Any]:

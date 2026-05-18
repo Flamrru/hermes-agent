@@ -109,6 +109,9 @@ class ClaudeCLIClient:
         timeout: float | None = None,
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = None,
+        reasoning_config: dict[str, Any] | None = None,
+        request_overrides: dict[str, Any] | None = None,
+        max_tokens: int | None = None,
         **_: Any,
     ) -> Any:
         del tool_choice
@@ -117,6 +120,9 @@ class ClaudeCLIClient:
             messages=list(messages or []),
             tools=tools,
             timeout=_timeout_seconds(timeout),
+            max_tokens=max_tokens,
+            reasoning_config=reasoning_config,
+            request_overrides=request_overrides,
         )
 
 

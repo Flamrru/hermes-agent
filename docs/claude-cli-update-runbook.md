@@ -68,6 +68,8 @@ Claude CLI session behavior:
 - Follow-up turns in the same Hermes session must use `mode=resume`.
 - Normal follow-up turns should send `delta_messages=1`.
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
+- `/reasoning <level>` must map to Claude CLI's `--effort` flag and must not be
+  written into the prompt text.
 
 Image and browser vision behavior:
 
@@ -82,6 +84,16 @@ Auxiliary behavior:
 - Auxiliary Claude CLI clients must be task-scoped.
 - `auxiliary:vision`, `auxiliary:title_generation`, `auxiliary:compression`, etc. must not share one Claude CLI conversation.
 - Title generation must not resume the vision auxiliary session.
+
+Reasoning behavior:
+
+- Hermes `minimal` maps to Claude CLI `--effort low`.
+- Hermes `low`, `medium`, and `high` map directly.
+- Hermes `xhigh` maps to Claude CLI `--effort max`.
+- Hermes `none` removes any configured `--effort` argument for that call, falling
+  back to Claude CLI's default behavior.
+- Changing effort must not change message/session hashes or force full-history
+  replay by itself.
 
 Hermes behavior:
 
@@ -109,6 +121,8 @@ Run focused tests:
 venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
   tests/agent/test_auxiliary_client.py \
+  tests/gateway/test_reasoning_command.py \
+  tests/test_hermes_constants.py \
   tests/run_agent/test_background_review.py \
   tests/run_agent/test_provider_parity.py \
   tests/run_agent/test_async_httpx_del_neuter.py \
@@ -152,6 +166,40 @@ mode=resume
 delta_messages=1
 context_changed=False
 prefix_changed=False
+```
+
+### 1b. Reasoning / Thinking Effort
+
+Send:
+
+```text
+/reasoning high
+```
+
+Then send a small follow-up task. Expected logs:
+
+```text
+mode=resume
+delta_messages=1
+cli_effort=high
+```
+
+Then send:
+
+```text
+/reasoning xhigh
+```
+
+Expected logs on the next task:
+
+```text
+cli_effort=max
+```
+
+Reset to cheaper default when done:
+
+```text
+/reasoning medium
 ```
 
 ### 2. Browser Vision
@@ -252,6 +300,8 @@ Healthy signs:
 - Main follow-up: `mode=resume`, `delta_messages=1`.
 - Browser vision: `task_id=auxiliary:vision`, `cli_images=1`.
 - `/new`: first turn `mode=fresh`, second turn `mode=resume`.
+- `/reasoning high`: runtime request log shows `cli_effort=high`.
+- `/reasoning xhigh`: runtime request log shows `cli_effort=max`.
 - Large cached token counts are okay when cache is being reused.
 - Large `cache_write_tokens` can happen on fresh sessions or big tasks, but should not happen every small follow-up.
 
