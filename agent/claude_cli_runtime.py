@@ -710,12 +710,17 @@ class ClaudeCliRuntime:
     ) -> tuple[dict[str, Any], str | None]:
         with tempfile.TemporaryDirectory(prefix="hermes-claude-cli-") as tmpdir:
             tmp_path = Path(tmpdir)
-            progress_path = tmp_path / "tool-progress.jsonl" if tool_progress_callback else None
-            mcp_config = self._write_mcp_config(
-                tmp_path,
-                tool_names,
-                user_task=user_task,
-                progress_path=progress_path,
+            use_mcp = bool(tool_names)
+            progress_path = tmp_path / "tool-progress.jsonl" if use_mcp and tool_progress_callback else None
+            mcp_config = (
+                self._write_mcp_config(
+                    tmp_path,
+                    tool_names,
+                    user_task=user_task,
+                    progress_path=progress_path,
+                )
+                if use_mcp
+                else None
             )
 
             command = self._build_command(
@@ -807,7 +812,7 @@ class ClaudeCliRuntime:
         *,
         model: str,
         effort: str | None,
-        mcp_config: Path,
+        mcp_config: Path | None,
         system_text: str,
         resume_session_id: str | None,
         fresh_session_id: str | None,
@@ -822,9 +827,10 @@ class ClaudeCliRuntime:
             command = self._remove_flag_value(command, "--effort")
             if effort:
                 command = self._ensure_flag_value(command, "--effort", effort)
-        command = self._ensure_flag_value(command, "--mcp-config", str(mcp_config))
-        command = self._ensure_flag(command, "--strict-mcp-config")
-        command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
+        if mcp_config is not None:
+            command = self._ensure_flag_value(command, "--mcp-config", str(mcp_config))
+            command = self._ensure_flag(command, "--strict-mcp-config")
+            command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
         if not self._has_flag(command, "--max-turns"):
             command.extend(["--max-turns", os.getenv("HERMES_CLAUDE_CLI_MAX_TURNS", "20")])
         if system_text:

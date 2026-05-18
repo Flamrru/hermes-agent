@@ -227,6 +227,8 @@ class TestGenerateTitle:
         call_llm_mock.assert_called_once()
         assert call_llm_mock.call_args.kwargs["provider"] == "anthropic"
         assert call_llm_mock.call_args.kwargs["model"] == "claude-haiku-4-5-20251001"
+        assert call_llm_mock.call_args.kwargs["timeout"] == 8.0
+        assert call_llm_mock.call_args.kwargs["max_tokens"] == 64
 
     def test_auto_title_for_claude_cli_honors_configured_title_model(self):
         mock_response = MagicMock()
@@ -248,6 +250,24 @@ class TestGenerateTitle:
         assert call_llm_mock.call_args.kwargs["provider"] == "anthropic"
         assert call_llm_mock.call_args.kwargs["model"] == "claude-sonnet-4-6"
         assert call_llm_mock.call_args.kwargs["timeout"] == 12
+
+    def test_auto_title_for_claude_cli_suppresses_failure_callback(self):
+        captured = []
+
+        def _cb(task, exc):
+            captured.append((task, exc))
+
+        with patch("agent.title_generator._title_generation_config", return_value={"provider": "auto"}):
+            with patch("agent.title_generator.call_llm", side_effect=TimeoutError("slow title")):
+                title = generate_title(
+                    "question",
+                    "answer",
+                    failure_callback=_cb,
+                    main_runtime={"provider": "anthropic", "api_mode": "claude_cli"},
+                )
+
+        assert title is None
+        assert captured == []
 
     def test_explicit_title_provider_allows_claude_cli_main_runtime(self):
         mock_response = MagicMock()

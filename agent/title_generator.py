@@ -25,6 +25,8 @@ _TITLE_PROMPT = (
     "Write the title in the same language the user is writing in. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
 )
+_CLAUDE_CLI_TITLE_TIMEOUT_SECONDS = 8.0
+_TITLE_MAX_TOKENS = 64
 
 _TITLE_PROMPT_PINNED_LANGUAGE = (
     "Generate a short, descriptive title (3-7 words) for a conversation that starts with the "
@@ -75,13 +77,13 @@ def _title_generation_overrides(main_runtime: dict = None) -> dict:
     runtime_api_mode = str(runtime.get("api_mode") or "").strip().lower()
     if runtime_provider == "anthropic" and runtime_api_mode == "claude_cli":
         model = str(task_config.get("model", "") or "").strip() or "claude-haiku-4-5-20251001"
-        timeout = task_config.get("timeout")
+        timeout = task_config.get("timeout", _CLAUDE_CLI_TITLE_TIMEOUT_SECONDS)
         overrides = {
             "provider": "anthropic",
             "model": model,
+            "timeout": timeout,
+            "_suppress_failure_callback": True,
         }
-        if timeout is not None:
-            overrides["timeout"] = timeout
         return overrides
     return {}
 
@@ -125,10 +127,11 @@ def generate_title(
 
     try:
         effective_timeout = call_overrides.pop("timeout", timeout)
+        suppress_failure_callback = bool(call_overrides.pop("_suppress_failure_callback", False))
         response = call_llm(
             task="title_generation",
             messages=messages,
-            max_tokens=500,
+            max_tokens=_TITLE_MAX_TOKENS,
             temperature=0.3,
             timeout=effective_timeout,
             main_runtime=main_runtime,
@@ -156,7 +159,7 @@ def generate_title(
         # Full detail at debug level for operators who need the stack.
         logger.warning("Title generation failed: %s", e)
         logger.debug("Title generation traceback", exc_info=True)
-        if failure_callback is not None:
+        if failure_callback is not None and not suppress_failure_callback:
             try:
                 failure_callback("title generation", e)
             except Exception:

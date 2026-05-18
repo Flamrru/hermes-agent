@@ -64,6 +64,32 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert response.usage.prompt_tokens_details.cached_tokens == 6
 
 
+def test_runtime_omits_mcp_for_toolless_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="title-generation")
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="claude-haiku-4-5-20251001",
+            messages=[{"role": "user", "content": "Generate title"}],
+            tools=[],
+        )
+
+    cmd = captured["cmd"]
+    assert "--mcp-config" not in cmd
+    assert "--strict-mcp-config" not in cmd
+    assert "--allowedTools" not in cmd
+
+
 def test_runtime_translates_reasoning_effort_to_claude_cli_flag(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}

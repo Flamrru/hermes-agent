@@ -45,15 +45,21 @@ Most intentional patch surface should stay in these files:
 agent/claude_cli_runtime.py
 agent/claude_cli_client.py
 agent/auxiliary_client.py
+agent/title_generator.py
 run_agent.py
+gateway/run.py
 mcp_tools_serve.py
 .gitignore
 tests/agent/test_claude_cli_runtime.py
 tests/agent/test_auxiliary_client.py
+tests/agent/test_title_generator.py
+tests/gateway/test_title_failure_callback.py
 tests/run_agent/test_background_review.py
+tests/run_agent/test_run_agent.py
 tests/run_agent/test_provider_parity.py
 tests/run_agent/test_async_httpx_del_neuter.py
 tests/agent/test_context_compressor_summary_continuity.py
+tests/hermes_cli/test_kanban_core_functionality.py
 docs/claude-cli-openclaw-findings.md
 docs/claude-cli-update-runbook.md
 ```
@@ -78,6 +84,10 @@ Claude CLI session behavior:
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
 - `/reasoning <level>` must map to Claude CLI's `--effort` flag and must not be
   written into the prompt text.
+- Claude CLI must run from Hermes' active workspace cwd, not the agent repo cwd.
+  `run_agent.py` resolves this from `TERMINAL_CWD` / `MESSAGING_CWD` and passes
+  that cwd into both the main `ClaudeCliRuntime` and the `ClaudeCLIClient`
+  auxiliary shim.
 
 Image and browser vision behavior:
 
@@ -96,6 +106,14 @@ Auxiliary behavior:
   should not spend Opus Max quota. The title generator locally downgrades that
   background title call to Claude CLI Haiku while keeping normal Hermes `auto`
   behavior for non-Claude-CLI agents.
+- Title generation failures for Claude CLI sessions must not be sent back into
+  Telegram as user-visible error messages. They may be logged, but chat output
+  should stay clean.
+- Title generation should remain nonessential. If it times out or fails, Hermes
+  should continue without retry loops that burn main-agent usage.
+- Tool-less Claude CLI calls such as title generation should not receive
+  `--mcp-config`, `--strict-mcp-config`, or `--allowedTools`; the MCP bridge is
+  only needed when Hermes tools are actually exposed to Claude CLI.
 
 Reasoning behavior:
 
@@ -139,8 +157,11 @@ venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
   tests/agent/test_auxiliary_client.py \
   tests/agent/test_title_generator.py \
+  tests/gateway/test_title_failure_callback.py \
   tests/test_mcp_tools_serve.py \
   tests/gateway/test_reasoning_command.py \
+  tests/run_agent/test_run_agent.py::test_aiagent_uses_claude_cli_client \
+  tests/run_agent/test_run_agent.py::test_aiagent_claude_cli_runtime_uses_terminal_cwd \
   tests/test_hermes_constants.py \
   tests/run_agent/test_background_review.py \
   tests/run_agent/test_provider_parity.py \
@@ -156,6 +177,24 @@ venv/bin/python -m pytest -n0 tests/agent tests/run_agent -q
 ```
 
 Known note: the broad sweep may include unrelated upstream/local failures. Focus first on failures touching Claude CLI routing, auxiliary clients, browser vision, provider parity, compression, or background review.
+
+Optional tool-surface sweep:
+
+```bash
+venv/bin/python -m pytest -n0 \
+  tests/tools/test_cronjob_tools.py \
+  tests/tools/test_kanban_tools.py \
+  tests/tools/test_skill_manager_tool.py \
+  tests/tools/test_skills_tool.py \
+  tests/test_toolsets.py \
+  tests/hermes_cli/test_kanban_core_functionality.py \
+  tests/hermes_cli/test_cron.py \
+  -q
+```
+
+Known note: Kanban fake-PID tests must mock PID liveness. Do not let unit tests
+probe arbitrary live-system PIDs through `os.kill(pid, 0)`, because
+`tests/conftest.py` intentionally blocks that.
 
 ## Live Smoke Test
 
@@ -323,7 +362,8 @@ Healthy signs:
 - Browser vision: `task_id=auxiliary:vision`, `cli_images=1`.
 - `/new`: first turn `mode=fresh`, second turn `mode=resume`.
 - `/reasoning high`: runtime request log shows `cli_effort=high`.
-- `/reasoning xhigh`: runtime request log shows `cli_effort=max`.
+- `/reasoning max`: runtime request log shows `cli_effort=max`.
+- `/reasoning xhigh`: accepted as compatibility alias and also logs `cli_effort=max`.
 - Large cached token counts are okay when cache is being reused.
 - Large `cache_write_tokens` can happen on fresh sessions or big tasks, but should not happen every small follow-up.
 
@@ -334,3 +374,45 @@ Bad signs:
 - Raw `data:image` in CLI prompt diagnostics.
 - Aux tasks sharing one generic Claude CLI session.
 - `/new` resuming the old CLI session.
+- Claude CLI answers from the repo cwd (`/Users/dio/.hermes/hermes-agent`) when
+  the active user workspace should be different.
+- User-visible Telegram messages like `Auxiliary title generation failed`.
+
+## Current Verified Baseline
+
+Latest known good local validation:
+
+```text
+522 passed, 1 skipped
+```
+
+Covered areas:
+
+- Claude CLI runtime fresh/resume/session binding.
+- Primary Hermes system prompt through `--system-prompt`.
+- Claude CLI cwd resolution from Hermes workspace.
+- Reasoning `/reasoning max` / `xhigh` to `--effort max`.
+- MCP bridge and Telegram tool progress.
+- Title generation routing/failure visibility.
+- Tool-less title calls avoid MCP setup overhead.
+- Cronjob, Kanban, Skills, Toolsets.
+
+Latest known good live Telegram behavior:
+
+```text
+HERMES_CLI_FULL_CAPABILITY_REALTEST_02
+HERMES_CLI_ACCIDENTAL_PROMPT_RECOVERY_01
+```
+
+Expected log shape for that recovery follow-up:
+
+```text
+mode=resume
+delta_messages=1
+context_changed=False
+prefix_changed=False
+```
+
+The full capability test used terminal, file read/write/search, browser,
+browser vision, skills, and cron-list paths through Hermes MCP. The follow-up
+resumed the same Claude CLI session without full-history replay.
