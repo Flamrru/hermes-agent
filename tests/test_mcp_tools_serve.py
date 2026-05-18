@@ -14,3 +14,20 @@ def test_mcp_tool_filter_excludes_agent_loop_tools(monkeypatch):
     tools = mcp_tools_serve._mcp_tool_definitions()
 
     assert [tool["name"] for tool in tools] == ["read_file"]
+
+
+def test_mcp_progress_event_writes_jsonl(monkeypatch, tmp_path):
+    progress_path = tmp_path / "progress.jsonl"
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH", str(progress_path))
+
+    mcp_tools_serve._emit_progress(
+        "tool.started",
+        "terminal",
+        {"command": "pwd"},
+    )
+
+    payload = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert payload["event"] == "tool.started"
+    assert payload["name"] == "terminal"
+    assert payload["preview"] == "pwd"
+    assert payload["args"] == {"command": "pwd"}

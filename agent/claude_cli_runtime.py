@@ -59,6 +59,8 @@ _CLAUDE_CLI_EFFORT_MAP = {
     "max": "max",
 }
 
+_TOOL_PROGRESS_POLL_SECONDS = 0.1
+
 
 def _json_dumps_stable(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -448,6 +450,7 @@ class ClaudeCliRuntime:
         reasoning_config: dict[str, Any] | None = None,
         request_overrides: dict[str, Any] | None = None,
         stream_callback: Any = None,
+        tool_progress_callback: Any = None,
         user_task: str | None = None,
         **_: Any,
     ) -> Any:
@@ -549,6 +552,7 @@ class ClaudeCliRuntime:
             tool_names=tool_names,
             user_task=user_task,
             stream_callback=stream_callback,
+            tool_progress_callback=tool_progress_callback,
         )
         if session_id:
             self._save_binding(
@@ -684,26 +688,40 @@ class ClaudeCliRuntime:
         tool_names: list[str],
         user_task: str | None,
         stream_callback: Any,
+        tool_progress_callback: Any = None,
     ) -> tuple[dict[str, Any], str | None]:
         with tempfile.TemporaryDirectory(prefix="hermes-claude-cli-") as tmpdir:
             tmp_path = Path(tmpdir)
-            mcp_config = self._write_mcp_config(tmp_path, tool_names, user_task=user_task)
-            system_file = None
-            if system_text:
-                system_file = tmp_path / "system-prompt.txt"
-                system_file.write_text(system_text, encoding="utf-8")
+            progress_path = tmp_path / "tool-progress.jsonl" if tool_progress_callback else None
+            mcp_config = self._write_mcp_config(
+                tmp_path,
+                tool_names,
+                user_task=user_task,
+                progress_path=progress_path,
+            )
 
             command = self._build_command(
                 model=model,
                 effort=effort,
                 mcp_config=mcp_config,
-                system_file=system_file,
+                system_text=system_text,
                 resume_session_id=resume_session_id,
                 fresh_session_id=fresh_session_id,
             )
+            stop_progress = threading.Event()
+            progress_thread = None
+            seen_progress_events: set[str] = set()
             try:
                 lock_key = resume_session_id or fresh_session_id or self.session_key
                 with _session_lock(lock_key):
+                    if progress_path is not None and tool_progress_callback:
+                        progress_thread = threading.Thread(
+                            target=self._tail_tool_progress,
+                            args=(progress_path, tool_progress_callback, stop_progress, seen_progress_events),
+                            name="hermes-claude-cli-tool-progress",
+                            daemon=True,
+                        )
+                        progress_thread.start()
                     proc = subprocess.run(
                         command,
                         input=prompt_text,
@@ -720,6 +738,12 @@ class ClaudeCliRuntime:
                     f"Could not start Claude CLI command '{self.command}'. "
                     "Install Claude Code CLI or set HERMES_CLAUDE_CLI_COMMAND/CLAUDE_CLI_PATH."
                 ) from exc
+            finally:
+                stop_progress.set()
+                if progress_thread is not None:
+                    progress_thread.join(timeout=1.0)
+                if progress_path is not None and tool_progress_callback:
+                    self._drain_tool_progress(progress_path, tool_progress_callback, seen=seen_progress_events)
 
         output = self._parse_cli_output(proc.stdout or "", stream_callback=stream_callback)
         if proc.returncode != 0:
@@ -735,6 +759,7 @@ class ClaudeCliRuntime:
         tool_names: list[str],
         *,
         user_task: str | None,
+        progress_path: Path | None = None,
     ) -> Path:
         server_path = Path(__file__).resolve().parents[1] / "mcp_tools_serve.py"
         env = {
@@ -744,6 +769,8 @@ class ClaudeCliRuntime:
             "HERMES_CLAUDE_CLI_MCP_TASK_ID": self.task_id,
             "HERMES_CLAUDE_CLI_MCP_USER_TASK": user_task or "",
         }
+        if progress_path is not None:
+            env["HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH"] = str(progress_path)
         payload = {
             "mcpServers": {
                 "hermes": {
@@ -763,7 +790,7 @@ class ClaudeCliRuntime:
         model: str,
         effort: str | None,
         mcp_config: Path,
-        system_file: Path | None,
+        system_text: str,
         resume_session_id: str | None,
         fresh_session_id: str | None,
     ) -> list[str]:
@@ -782,8 +809,8 @@ class ClaudeCliRuntime:
         command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
         if not self._has_flag(command, "--max-turns"):
             command.extend(["--max-turns", os.getenv("HERMES_CLAUDE_CLI_MAX_TURNS", "20")])
-        if system_file is not None:
-            command = self._ensure_flag_value(command, "--append-system-prompt-file", str(system_file))
+        if system_text:
+            command = self._ensure_flag_value(command, "--append-system-prompt", system_text)
         if resume_session_id:
             command = self._ensure_flag_value(command, "--resume", resume_session_id)
         elif fresh_session_id:
@@ -791,6 +818,74 @@ class ClaudeCliRuntime:
         if "-p" not in command and "--print" not in command:
             command.append("-p")
         return command
+
+    def _tail_tool_progress(
+        self,
+        path: Path,
+        callback: Any,
+        stop_event: threading.Event,
+        seen: set[str],
+    ) -> None:
+        offset = 0
+        while not stop_event.is_set():
+            offset = self._drain_tool_progress(path, callback, offset=offset, seen=seen)
+            stop_event.wait(_TOOL_PROGRESS_POLL_SECONDS)
+        self._drain_tool_progress(path, callback, offset=offset, seen=seen)
+
+    def _drain_tool_progress(
+        self,
+        path: Path,
+        callback: Any,
+        *,
+        offset: int = 0,
+        seen: set[str] | None = None,
+    ) -> int:
+        if not path.exists():
+            return offset
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                f.seek(offset)
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except Exception:
+                        continue
+                    if seen is not None:
+                        key = _json_dumps_stable(event)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    self._emit_tool_progress_event(event, callback)
+                return f.tell()
+        except Exception as exc:
+            logger.debug("Claude CLI tool progress bridge failed: %s", exc)
+            return offset
+
+    def _emit_tool_progress_event(self, event: dict[str, Any], callback: Any) -> None:
+        if not callable(callback) or not isinstance(event, dict):
+            return
+        event_type = str(event.get("event") or "")
+        tool_name = str(event.get("name") or "")
+        if not event_type or not tool_name:
+            return
+        args = event.get("args")
+        if not isinstance(args, dict):
+            args = {}
+        preview = event.get("preview")
+        if preview is not None:
+            preview = str(preview)
+        kwargs = {}
+        if "duration" in event:
+            kwargs["duration"] = event.get("duration")
+        if "is_error" in event:
+            kwargs["is_error"] = event.get("is_error")
+        try:
+            callback(event_type, tool_name, preview, args, **kwargs)
+        except Exception as exc:
+            logger.debug("Claude CLI tool progress callback failed: %s", exc)
 
     def _has_flag(self, command: list[str], flag: str) -> bool:
         return flag in command

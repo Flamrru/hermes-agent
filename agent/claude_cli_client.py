@@ -111,6 +111,7 @@ class ClaudeCLIClient:
         tool_choice: Any = None,
         reasoning_config: dict[str, Any] | None = None,
         request_overrides: dict[str, Any] | None = None,
+        tool_progress_callback: Any = None,
         max_tokens: int | None = None,
         **_: Any,
     ) -> Any:
@@ -123,6 +124,7 @@ class ClaudeCLIClient:
             max_tokens=max_tokens,
             reasoning_config=reasoning_config,
             request_overrides=request_overrides,
+            tool_progress_callback=tool_progress_callback,
         )
 
 

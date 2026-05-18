@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import time
 from typing import Any
 
 logger = logging.getLogger("hermes.mcp_tools_serve")
@@ -64,6 +65,39 @@ def _content_text(value: Any) -> str:
         return str(value)
 
 
+def _tool_preview(name: str, arguments: dict[str, Any]) -> str:
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "terminal":
+        return str(args.get("command") or args.get("cmd") or "").strip()
+    if name in {"read_file", "write_file", "search_files"}:
+        path = args.get("path") or args.get("directory") or args.get("pattern") or ""
+        return str(path).strip()
+    try:
+        return json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
+    except Exception:
+        return str(args)[:500]
+
+
+def _emit_progress(event: str, name: str, arguments: dict[str, Any] | None = None, **extra: Any) -> None:
+    path = os.getenv("HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH", "").strip()
+    if not path:
+        return
+    args = arguments if isinstance(arguments, dict) else {}
+    payload = {
+        "event": event,
+        "name": name,
+        "args": args,
+        "preview": _tool_preview(name, args),
+        **extra,
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+            f.flush()
+    except Exception as exc:
+        logger.debug("Could not write Claude CLI MCP progress event: %s", exc)
+
+
 async def main() -> None:
     try:
         from mcp.server.lowlevel import NotificationOptions, Server
@@ -91,6 +125,7 @@ async def main() -> None:
 
     @server.call_tool(validate_input=True)
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[Any]:
+        arguments = arguments or {}
         enabled = _load_enabled_tool_names()
         if enabled is not None and name not in enabled:
             return [
@@ -108,14 +143,29 @@ async def main() -> None:
             ]
         from model_tools import handle_function_call
 
-        result = handle_function_call(
-            name,
-            arguments or {},
-            task_id=os.getenv("HERMES_CLAUDE_CLI_MCP_TASK_ID") or None,
-            session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
-            user_task=os.getenv("HERMES_CLAUDE_CLI_MCP_USER_TASK") or None,
-            enabled_tools=sorted(enabled) if enabled is not None else None,
-        )
+        _emit_progress("tool.started", name, arguments)
+        start = time.time()
+        is_error = False
+        try:
+            result = handle_function_call(
+                name,
+                arguments,
+                task_id=os.getenv("HERMES_CLAUDE_CLI_MCP_TASK_ID") or None,
+                session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
+                user_task=os.getenv("HERMES_CLAUDE_CLI_MCP_USER_TASK") or None,
+                enabled_tools=sorted(enabled) if enabled is not None else None,
+            )
+        except Exception as exc:
+            is_error = True
+            result = {"error": f"Error executing tool '{name}': {exc}"}
+        finally:
+            _emit_progress(
+                "tool.completed",
+                name,
+                arguments,
+                duration=time.time() - start,
+                is_error=is_error,
+            )
         return [types.TextContent(type="text", text=_content_text(result))]
 
     async with stdio_server() as streams:

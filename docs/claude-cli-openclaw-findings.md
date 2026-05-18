@@ -15,6 +15,34 @@ The goal is to make Hermes route Anthropic/Claude work through the logged-in Cla
 
 The target behavior is not "generic OpenAI-compatible wrapper around Claude". The target is a first-class Claude CLI runtime that preserves Claude Code session state and avoids replaying full context every turn.
 
+## Finding 0: 2026-05-18 API-Parity Gap Found In System Prompt And Tool Progress
+
+After the first live Telegram tests, the Claude CLI route could answer and use MCP tools, but it was still not equivalent to the normal Hermes API path:
+
+- The model did not reliably behave as the Hermes agent.
+- Telegram did not show tool calls the same way the API path does.
+
+Root causes found in the code:
+
+1. `agent/claude_cli_runtime.py` skipped `role=system` messages from stdin, which is correct, but then sent the collected Hermes system prompt through `--append-system-prompt-file`.
+2. The installed Claude Code CLI documented `--append-system-prompt` and `--system-prompt`, but not `--append-system-prompt-file`.
+3. Claude CLI MCP tools executed in `mcp_tools_serve.py`, outside Hermes' normal direct tool-call loop, so Hermes' existing `tool_progress_callback` did not see those calls.
+
+Patch direction:
+
+- Pass Hermes' fresh-session system prompt through Claude CLI's supported `--append-system-prompt` flag.
+- Keep resume turns system-prompt-free so Claude CLI session state and prompt cache remain useful.
+- Add one central progress bridge from `mcp_tools_serve.py` to `ClaudeCliRuntime` via a temporary JSONL file.
+- Forward those MCP tool events into Hermes' existing `tool_progress_callback`; do not patch each tool separately.
+
+Validation added:
+
+```text
+venv/bin/python -m py_compile agent/claude_cli_runtime.py agent/claude_cli_client.py mcp_tools_serve.py run_agent.py
+venv/bin/python -m pytest -n0 tests/agent/test_claude_cli_runtime.py tests/test_mcp_tools_serve.py tests/gateway/test_reasoning_command.py -q
+45 passed
+```
+
 ## Finding 1: Current Hermes Claude CLI Path Was Functionally Working But Wasting Usage
 
 Hermes was able to call Claude Code CLI and receive answers, including through Telegram. However, the audit logs showed that main chat turns were starting fresh instead of resuming the existing Claude CLI session.

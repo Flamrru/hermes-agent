@@ -48,6 +48,11 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert "--session-id" in cmd
     assert "--resume" not in cmd
     assert "--tools" not in cmd
+    assert "--append-system-prompt" in cmd
+    system_prompt = cmd[cmd.index("--append-system-prompt") + 1]
+    assert "stable system" in system_prompt
+    assert "Hermes tools are available" in system_prompt
+    assert "--append-system-prompt-file" not in cmd
     assert "read_file" not in captured["kwargs"]["input"]
     assert "stable system" not in captured["kwargs"]["input"]
     assert captured["kwargs"]["input"] == "User:\nSay hello"
@@ -156,6 +161,27 @@ def test_claude_cli_client_forwards_reasoning_config(tmp_path):
     assert captured["reasoning_config"] == {"enabled": True, "effort": "high"}
 
 
+def test_claude_cli_client_forwards_tool_progress_callback(tmp_path):
+    captured = {}
+    client = ClaudeCLIClient(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+
+    def fake_complete(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(choices=[])
+
+    def progress_callback(*_args, **_kwargs):
+        pass
+
+    client._runtime.complete = fake_complete
+    client.chat.completions.create(
+        model="sonnet",
+        messages=[{"role": "user", "content": "hello"}],
+        tool_progress_callback=progress_callback,
+    )
+
+    assert captured["tool_progress_callback"] is progress_callback
+
+
 def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}
@@ -198,6 +224,48 @@ def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, m
     assert hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_TASK_ID"] == "task-123"
     assert hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_USER_TASK"] == "audit task"
     assert captured["cmd"][captured["cmd"].index("--allowedTools") + 1] == "mcp__hermes__*"
+
+
+def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    events = []
+
+    def fake_run(cmd, **kwargs):
+        mcp_path = Path(cmd[cmd.index("--mcp-config") + 1])
+        mcp = json.loads(mcp_path.read_text(encoding="utf-8"))
+        progress_path = Path(mcp["mcpServers"]["hermes"]["env"]["HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH"])
+        progress_path.write_text(
+            json.dumps(
+                {
+                    "event": "tool.started",
+                    "name": "terminal",
+                    "args": {"command": "pwd"},
+                    "preview": "pwd",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    def progress_callback(event_type, tool_name=None, preview=None, args=None, **kwargs):
+        events.append((event_type, tool_name, preview, args, kwargs))
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use terminal"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+            tool_progress_callback=progress_callback,
+        )
+
+    assert events == [("tool.started", "terminal", "pwd", {"command": "pwd"}, {})]
 
 
 def test_runtime_mcp_config_stabilizes_tool_names_from_request_tools(tmp_path, monkeypatch):

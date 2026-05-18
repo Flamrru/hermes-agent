@@ -802,6 +802,7 @@ def build_api_kwargs(agent, api_messages: list) -> dict:
             "max_tokens": agent.max_tokens,
             "reasoning_config": agent.reasoning_config,
             "request_overrides": agent.request_overrides,
+            "tool_progress_callback": agent.tool_progress_callback,
             "user_task": None,
         }
 

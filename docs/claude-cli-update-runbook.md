@@ -65,6 +65,9 @@ Avoid broad rewrites outside these files unless upstream moved the relevant prov
 Claude CLI session behavior:
 
 - First turn in a new Hermes session must start a fresh Claude CLI session.
+- Fresh turns must pass Hermes' system prompt via Claude CLI's supported
+  `--append-system-prompt` flag. Do not use `--append-system-prompt-file`
+  unless the installed Claude CLI documents/supports it again.
 - Follow-up turns in the same Hermes session must use `mode=resume`.
 - Normal follow-up turns should send `delta_messages=1`.
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
@@ -101,6 +104,9 @@ Hermes behavior:
 
 - Keep Hermes tool routing intact.
 - MCP tool calls should still flow through Hermes' intended tool loop.
+- Claude CLI MCP tool calls must bridge `tool.started`/`tool.completed` back
+  into Hermes' existing `tool_progress_callback`, so Telegram/API-style tool
+  progress stays visible without patching individual tools.
 - Do not replace Hermes context compression with a separate custom compressor unless strictly necessary.
 - The Claude CLI path should act like a provider/runtime bridge, not a forked agent loop.
 
@@ -123,6 +129,7 @@ Run focused tests:
 venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
   tests/agent/test_auxiliary_client.py \
+  tests/test_mcp_tools_serve.py \
   tests/gateway/test_reasoning_command.py \
   tests/test_hermes_constants.py \
   tests/run_agent/test_background_review.py \
