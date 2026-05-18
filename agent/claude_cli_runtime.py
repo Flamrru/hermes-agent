@@ -33,6 +33,7 @@ CLAUDE_CLI_MARKER_BASE_URL = "claude-cli://local"
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _SESSION_FILE_NAME = "claude_cli_sessions.json"
+_RUNTIME_CONTRACT_VERSION = "system-prompt-v2"
 
 logger = logging.getLogger(__name__)
 
@@ -362,7 +363,8 @@ def _system_prompt_text(messages: Iterable[dict[str, Any]]) -> str:
     chunks.append(
         "Hermes tools are available through the Claude Code MCP server named "
         "'hermes'. Use those MCP tools when external actions or local context "
-        "are needed."
+        "are needed. Claude Code CLI is only the local execution transport; "
+        "preserve the Hermes Agent identity and behavior from this system prompt."
     )
     return "\n\n".join(chunks).strip()
 
@@ -480,6 +482,7 @@ class ClaudeCliRuntime:
         can_resume = bool(
             binding
             and binding_session_id
+            and binding.get("runtime_contract_version") == _RUNTIME_CONTRACT_VERSION
             and len(request_messages) > sent_count
         )
         if can_resume:
@@ -562,6 +565,7 @@ class ClaudeCliRuntime:
                     "prefix_hash": self._messages_hash(request_messages),
                     "context_hash": context_hash,
                     "model": model or "",
+                    "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
                     "updated_at": time.time(),
                 }
             )
@@ -594,6 +598,8 @@ class ClaudeCliRuntime:
             return "no_binding"
         if not binding.get("session_id"):
             return "binding_missing_session_id"
+        if binding.get("runtime_contract_version") != _RUNTIME_CONTRACT_VERSION:
+            return "runtime_contract_version_mismatch"
         if sent_count > message_count:
             return "history_shorter_than_binding"
         if message_count <= sent_count:
@@ -810,7 +816,7 @@ class ClaudeCliRuntime:
         if not self._has_flag(command, "--max-turns"):
             command.extend(["--max-turns", os.getenv("HERMES_CLAUDE_CLI_MAX_TURNS", "20")])
         if system_text:
-            command = self._ensure_flag_value(command, "--append-system-prompt", system_text)
+            command = self._ensure_flag_value(command, "--system-prompt", system_text)
         if resume_session_id:
             command = self._ensure_flag_value(command, "--resume", resume_session_id)
         elif fresh_session_id:

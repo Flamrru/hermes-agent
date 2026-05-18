@@ -65,11 +65,16 @@ Avoid broad rewrites outside these files unless upstream moved the relevant prov
 Claude CLI session behavior:
 
 - First turn in a new Hermes session must start a fresh Claude CLI session.
-- Fresh turns must pass Hermes' system prompt via Claude CLI's supported
-  `--append-system-prompt` flag. Do not use `--append-system-prompt-file`
-  unless the installed Claude CLI documents/supports it again.
+- Fresh turns must pass Hermes' system prompt as Claude CLI's primary
+  `--system-prompt`, not as `--append-system-prompt`. Appending leaves Claude
+  Code's own identity dominant and breaks Hermes API parity on identity
+  questions.
+- Do not use `--append-system-prompt-file` unless the installed Claude CLI
+  documents/supports it again.
 - Follow-up turns in the same Hermes session must use `mode=resume`.
 - Normal follow-up turns should send `delta_messages=1`.
+- If the Claude CLI prompt contract changes, bump the runtime contract version
+  so old Claude CLI sessions are not resumed with stale identity/tool behavior.
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
 - `/reasoning <level>` must map to Claude CLI's `--effort` flag and must not be
   written into the prompt text.

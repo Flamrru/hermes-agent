@@ -43,6 +43,30 @@ venv/bin/python -m pytest -n0 tests/agent/test_claude_cli_runtime.py tests/test_
 45 passed
 ```
 
+## Finding 0B: `--append-system-prompt` Was Still Not Native Enough
+
+A later identity probe after `/new` returned:
+
+```text
+Ich bin Claude, Anthropics CLI-Assistent, hier in deiner Hermes-Agent-Umgebung.
+```
+
+The logs showed this was a fresh Claude CLI session, so the issue was not stale
+resume. The problem was priority: `--append-system-prompt` preserves Claude
+Code's own default system identity first and only appends Hermes afterward.
+That is useful for native Claude Code behavior, but it is not equivalent to
+Hermes' API path, where Hermes' system prompt is the primary system prompt.
+
+Patch direction:
+
+- Use Claude CLI's supported `--system-prompt` for fresh sessions.
+- Keep resume turns system-prompt-free.
+- Add a Claude CLI runtime contract version to saved bindings so sessions
+  created under the older appended-prompt behavior are not resumed.
+- Keep a small transport note in the system prompt: Claude Code CLI is the
+  local execution transport, but the assistant identity and behavior must stay
+  Hermes Agent.
+
 Live test follow-up:
 
 - `HERMES_CLI_PARITY_02` showed Telegram tool-progress bubbles for terminal,

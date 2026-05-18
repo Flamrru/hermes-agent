@@ -48,10 +48,12 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert "--session-id" in cmd
     assert "--resume" not in cmd
     assert "--tools" not in cmd
-    assert "--append-system-prompt" in cmd
-    system_prompt = cmd[cmd.index("--append-system-prompt") + 1]
+    assert "--system-prompt" in cmd
+    system_prompt = cmd[cmd.index("--system-prompt") + 1]
     assert "stable system" in system_prompt
     assert "Hermes tools are available" in system_prompt
+    assert "preserve the Hermes Agent identity" in system_prompt
+    assert "--append-system-prompt" not in cmd
     assert "--append-system-prompt-file" not in cmd
     assert "read_file" not in captured["kwargs"]["input"]
     assert "stable system" not in captured["kwargs"]["input"]
@@ -373,6 +375,45 @@ def test_runtime_resumes_with_delta_prompt(tmp_path, monkeypatch):
     assert "second" in second_prompt
     assert "stable system" not in second_prompt
     assert "ok 1" not in second_prompt
+
+
+def test_runtime_contract_change_starts_fresh_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f'{{"type":"result","result":"ok {len(calls)}","session_id":"sess-{len(calls)}"}}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "second"},
+    ]
+
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(model="sonnet", messages=first_messages, tools=[])
+
+    bindings = runtime._load_all_bindings()
+    bindings[runtime.session_key].pop("runtime_contract_version", None)
+    runtime._session_file.write_text(json.dumps(bindings), encoding="utf-8")
+
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(model="sonnet", messages=second_messages, tools=[])
+
+    assert "--resume" not in calls[1]["cmd"]
+    assert "--session-id" in calls[1]["cmd"]
+    assert "--system-prompt" in calls[1]["cmd"]
+    assert "first" in calls[1]["input"]
+    assert "second" in calls[1]["input"]
 
 
 def test_runtime_context_change_still_resumes_session(tmp_path, monkeypatch):
