@@ -210,6 +210,46 @@ class TestGenerateTitle:
         user_content = captured_kwargs["messages"][1]["content"]
         assert len(user_content) < 1100  # 500 + 500 + formatting
 
+    def test_skips_auto_title_for_claude_cli_main_runtime(self):
+        with patch("agent.title_generator._title_generation_config", return_value={"provider": "auto"}):
+            with patch("agent.title_generator.call_llm") as call_llm_mock:
+                title = generate_title(
+                    "question",
+                    "answer",
+                    main_runtime={"provider": "anthropic", "api_mode": "claude_cli"},
+                )
+
+        assert title is None
+        call_llm_mock.assert_not_called()
+
+    def test_explicit_title_provider_allows_claude_cli_main_runtime(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Cheap Title"
+
+        with patch("agent.title_generator._title_generation_config", return_value={"provider": "openrouter"}):
+            with patch("agent.title_generator.call_llm", return_value=mock_response) as call_llm_mock:
+                title = generate_title(
+                    "question",
+                    "answer",
+                    main_runtime={"provider": "anthropic", "api_mode": "claude_cli"},
+                )
+
+        assert title == "Cheap Title"
+        call_llm_mock.assert_called_once()
+
+    def test_disabled_title_generation_skips_all_runtimes(self):
+        with patch("agent.title_generator._title_generation_config", return_value={"enabled": False}):
+            with patch("agent.title_generator.call_llm") as call_llm_mock:
+                title = generate_title(
+                    "question",
+                    "answer",
+                    main_runtime={"provider": "openrouter", "api_mode": "chat_completions"},
+                )
+
+        assert title is None
+        call_llm_mock.assert_not_called()
+
 
 class TestAutoTitleSession:
     """Tests for auto_title_session() — the sync worker function."""

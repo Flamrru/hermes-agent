@@ -43,6 +43,27 @@ venv/bin/python -m pytest -n0 tests/agent/test_claude_cli_runtime.py tests/test_
 45 passed
 ```
 
+Live test follow-up:
+
+- `HERMES_CLI_PARITY_02` showed Telegram tool-progress bubbles for terminal,
+  write_file, read_file, search_files, browser_navigate, and browser_vision.
+- The main fresh turn was expected after `/new` and used `prompt_chars=1128`.
+- Vision auxiliary used `cli_images=1` and `prompt_chars=560`, so screenshot
+  base64 was not replayed as text.
+- The model correctly saw Hermes/Gateway identity in the system context.
+- Remaining cost issue: background `title_generation` still tried Opus via
+  Claude CLI after the user-visible answer, timed out after 30s, then retried
+  via a fallback Claude CLI auxiliary. This is nonessential and wastes usage.
+
+Mitigation added:
+
+- Auto title generation is skipped when the main runtime is
+  `provider=anthropic` + `api_mode=claude_cli` and
+  `auxiliary.title_generation.provider` is left at `auto`/`main`.
+- Users can still opt in by configuring `auxiliary.title_generation.provider`
+  explicitly to a cheap provider.
+- `auxiliary.title_generation.enabled: false` also disables it globally.
+
 ## Finding 1: Current Hermes Claude CLI Path Was Functionally Working But Wasting Usage
 
 Hermes was able to call Claude Code CLI and receive answers, including through Telegram. However, the audit logs showed that main chat turns were starting fresh instead of resuming the existing Claude CLI session.

@@ -48,6 +48,34 @@ def _title_language() -> str:
         return ""
 
 
+def _title_generation_config() -> dict:
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config()
+    except Exception:
+        return {}
+    aux = config.get("auxiliary", {}) if isinstance(config, dict) else {}
+    task_config = aux.get("title_generation", {}) if isinstance(aux, dict) else {}
+    return task_config if isinstance(task_config, dict) else {}
+
+
+def _should_skip_title_generation(main_runtime: dict = None) -> bool:
+    task_config = _title_generation_config()
+    if task_config.get("enabled") is False:
+        return True
+
+    provider = str(task_config.get("provider", "") or "").strip().lower()
+    explicit_provider = provider and provider not in {"auto", "main"}
+    if explicit_provider:
+        return False
+
+    runtime = main_runtime if isinstance(main_runtime, dict) else {}
+    runtime_provider = str(runtime.get("provider") or "").strip().lower()
+    runtime_api_mode = str(runtime.get("api_mode") or "").strip().lower()
+    return runtime_provider == "anthropic" and runtime_api_mode == "claude_cli"
+
+
 def generate_title(
     user_message: str,
     assistant_response: str,
@@ -66,6 +94,13 @@ def generate_title(
     ``AIAgent._emit_auxiliary_failure`` so the user sees a warning instead
     of silently accumulating untitled sessions.
     """
+    if _should_skip_title_generation(main_runtime):
+        logger.info(
+            "Skipping auto title generation for Claude CLI main runtime; "
+            "configure auxiliary.title_generation.provider explicitly to enable it."
+        )
+        return None
+
     # Truncate long messages to keep the request small
     user_snippet = user_message[:500] if user_message else ""
     assistant_snippet = assistant_response[:500] if assistant_response else ""

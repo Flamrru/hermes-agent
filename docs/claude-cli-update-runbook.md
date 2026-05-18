@@ -87,6 +87,10 @@ Auxiliary behavior:
 - Auxiliary Claude CLI clients must be task-scoped.
 - `auxiliary:vision`, `auxiliary:title_generation`, `auxiliary:compression`, etc. must not share one Claude CLI conversation.
 - Title generation must not resume the vision auxiliary session.
+- With Claude CLI main runtime, auto title generation should stay disabled
+  unless `auxiliary.title_generation.provider` is explicitly configured to a
+  cheap provider. Session titles are nonessential and should not spend Opus
+  Max quota by default.
 
 Reasoning behavior:
 
@@ -129,6 +133,7 @@ Run focused tests:
 venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
   tests/agent/test_auxiliary_client.py \
+  tests/agent/test_title_generator.py \
   tests/test_mcp_tools_serve.py \
   tests/gateway/test_reasoning_command.py \
   tests/test_hermes_constants.py \
