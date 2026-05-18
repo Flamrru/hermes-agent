@@ -1,0 +1,264 @@
+# Claude CLI Patch Update Runbook
+
+This repo carries a private Claude Code CLI routing patch for Hermes.
+
+The goal is:
+
+- Keep Hermes close to upstream.
+- Keep Claude CLI support isolated behind adapter/runtime code.
+- Preserve token efficiency: no full-history replay, no base64 image prompts, task-scoped auxiliary sessions.
+- Never push this private patch to upstream Hermes.
+
+## Remotes
+
+Expected remotes:
+
+```bash
+git remote -v
+```
+
+Important:
+
+- `origin` is upstream Hermes: `NousResearch/hermes-agent`.
+- `private` is the private repo for this patch: `Flamrru/hermes-agent-private`.
+- Do not push this branch to `origin`.
+
+## Normal Update Flow
+
+From the patch branch:
+
+```bash
+git checkout codex/claude-cli-provider
+git fetch origin
+git rebase origin/main
+```
+
+If rebase is clean, run the validation checklist below.
+
+If there are conflicts, preserve upstream Hermes behavior first and reapply only the private Claude CLI bridge.
+
+## Patch Areas
+
+Most intentional patch surface should stay in these files:
+
+```text
+agent/claude_cli_runtime.py
+agent/claude_cli_client.py
+agent/auxiliary_client.py
+run_agent.py
+mcp_tools_serve.py
+.gitignore
+tests/agent/test_claude_cli_runtime.py
+tests/agent/test_auxiliary_client.py
+tests/run_agent/test_background_review.py
+tests/run_agent/test_provider_parity.py
+tests/run_agent/test_async_httpx_del_neuter.py
+tests/agent/test_context_compressor_summary_continuity.py
+docs/claude-cli-openclaw-findings.md
+docs/claude-cli-update-runbook.md
+```
+
+Avoid broad rewrites outside these files unless upstream moved the relevant provider/runtime hooks.
+
+## Invariants That Must Survive Updates
+
+Claude CLI session behavior:
+
+- First turn in a new Hermes session must start a fresh Claude CLI session.
+- Follow-up turns in the same Hermes session must use `mode=resume`.
+- Normal follow-up turns should send `delta_messages=1`.
+- `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
+
+Image and browser vision behavior:
+
+- Structured image parts must not become raw base64 prompt text.
+- Data images must be written as content-addressed files under `.hermes-claude-cli-images/`.
+- Claude CLI prompt should receive image refs as `@/absolute/path/to/image.png`.
+- Logs for browser vision should show `cli_images=1`.
+- `prompt_chars` for vision should stay small, not hundreds of thousands.
+
+Auxiliary behavior:
+
+- Auxiliary Claude CLI clients must be task-scoped.
+- `auxiliary:vision`, `auxiliary:title_generation`, `auxiliary:compression`, etc. must not share one Claude CLI conversation.
+- Title generation must not resume the vision auxiliary session.
+
+Hermes behavior:
+
+- Keep Hermes tool routing intact.
+- MCP tool calls should still flow through Hermes' intended tool loop.
+- Do not replace Hermes context compression with a separate custom compressor unless strictly necessary.
+- The Claude CLI path should act like a provider/runtime bridge, not a forked agent loop.
+
+## Validation After Rebase
+
+Run syntax checks:
+
+```bash
+venv/bin/python -m py_compile \
+  agent/claude_cli_runtime.py \
+  agent/claude_cli_client.py \
+  agent/auxiliary_client.py \
+  run_agent.py \
+  mcp_tools_serve.py
+```
+
+Run focused tests:
+
+```bash
+venv/bin/python -m pytest -n0 \
+  tests/agent/test_claude_cli_runtime.py \
+  tests/agent/test_auxiliary_client.py \
+  tests/run_agent/test_background_review.py \
+  tests/run_agent/test_provider_parity.py \
+  tests/run_agent/test_async_httpx_del_neuter.py \
+  tests/agent/test_context_compressor_summary_continuity.py \
+  -q
+```
+
+Optional broader safety sweep:
+
+```bash
+venv/bin/python -m pytest -n0 tests/agent tests/run_agent -q
+```
+
+Known note: the broad sweep may include unrelated upstream/local failures. Focus first on failures touching Claude CLI routing, auxiliary clients, browser vision, provider parity, compression, or background review.
+
+## Live Smoke Test
+
+After restarting Hermes, test through Telegram.
+
+### 1. Normal Tool Loop
+
+Send:
+
+```text
+CLI_UPDATE_SMOKE_01
+
+Arbeite ausschließlich in /tmp/hermes-cli-update-smoke.
+Nutze terminal, write_file, read_file und search_files.
+Erstelle eine Datei marker.txt mit CLI_UPDATE_SMOKE_01.
+Lies sie wieder, suche nach CLI_UPDATE_SMOKE_01 und antworte:
+
+CLI_UPDATE_SMOKE_01 OK
+
+Liste die verwendeten Hermes MCP Tools.
+```
+
+Expected logs:
+
+```text
+mode=resume
+delta_messages=1
+context_changed=False
+prefix_changed=False
+```
+
+### 2. Browser Vision
+
+Send:
+
+```text
+CLI_UPDATE_VISION_SMOKE_01
+
+Nutze browser_navigate auf https://example.com.
+Nutze browser_vision und beschreibe kurz, was sichtbar ist.
+Schreibe danach /tmp/hermes-cli-update-smoke/vision.txt.
+Antworte:
+
+CLI_UPDATE_VISION_SMOKE_01 OK
+
+Liste die verwendeten Hermes MCP Tools.
+```
+
+Expected logs for the vision auxiliary call:
+
+```text
+task_id=auxiliary:vision
+cli_images=1
+prompt_chars small
+```
+
+Red flag:
+
+```text
+prompt_chars=500000+
+data:image/...base64
+```
+
+### 3. New Session
+
+Send `/new`, wait for the reset to apply, then send:
+
+```text
+CLI_UPDATE_NEW_SESSION_01
+
+Nutze read_file, um /tmp/hermes-cli-update-smoke/marker.txt zu lesen.
+Antworte:
+
+CLI_UPDATE_NEW_SESSION_01 OK
+```
+
+Expected first turn after `/new`:
+
+```text
+mode=fresh
+fresh_reason=history_shorter_than_binding
+```
+
+Send one follow-up:
+
+```text
+CLI_UPDATE_NEW_SESSION_RESUME_01
+
+Lies dieselbe Datei nochmal und antworte:
+
+CLI_UPDATE_NEW_SESSION_RESUME_01 OK
+```
+
+Expected:
+
+```text
+mode=resume
+delta_messages=1
+```
+
+## Push After Update
+
+Only push to the private remote:
+
+```bash
+git push private codex/claude-cli-provider
+```
+
+Do not open a PR to upstream.
+
+Do not push to:
+
+```bash
+git push origin codex/claude-cli-provider
+```
+
+## Quick Log Checks
+
+Useful log patterns:
+
+```bash
+rg -n "Claude CLI runtime request|Claude CLI runtime response|mode=|delta_messages|cli_images|fresh_reason|cache_write_tokens|cached_tokens" ~/.hermes/logs/agent.log | tail -n 120
+```
+
+Healthy signs:
+
+- Main follow-up: `mode=resume`, `delta_messages=1`.
+- Browser vision: `task_id=auxiliary:vision`, `cli_images=1`.
+- `/new`: first turn `mode=fresh`, second turn `mode=resume`.
+- Large cached token counts are okay when cache is being reused.
+- Large `cache_write_tokens` can happen on fresh sessions or big tasks, but should not happen every small follow-up.
+
+Bad signs:
+
+- Repeated full-history replay.
+- Very large `prompt_chars` on image/vision turns.
+- Raw `data:image` in CLI prompt diagnostics.
+- Aux tasks sharing one generic Claude CLI session.
+- `/new` resuming the old CLI session.
