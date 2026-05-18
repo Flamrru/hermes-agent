@@ -60,20 +60,30 @@ def _title_generation_config() -> dict:
     return task_config if isinstance(task_config, dict) else {}
 
 
-def _should_skip_title_generation(main_runtime: dict = None) -> bool:
+def _title_generation_overrides(main_runtime: dict = None) -> dict:
     task_config = _title_generation_config()
     if task_config.get("enabled") is False:
-        return True
+        return {"skip": True}
 
     provider = str(task_config.get("provider", "") or "").strip().lower()
     explicit_provider = provider and provider not in {"auto", "main"}
     if explicit_provider:
-        return False
+        return {}
 
     runtime = main_runtime if isinstance(main_runtime, dict) else {}
     runtime_provider = str(runtime.get("provider") or "").strip().lower()
     runtime_api_mode = str(runtime.get("api_mode") or "").strip().lower()
-    return runtime_provider == "anthropic" and runtime_api_mode == "claude_cli"
+    if runtime_provider == "anthropic" and runtime_api_mode == "claude_cli":
+        model = str(task_config.get("model", "") or "").strip() or "claude-haiku-4-5-20251001"
+        timeout = task_config.get("timeout")
+        overrides = {
+            "provider": "anthropic",
+            "model": model,
+        }
+        if timeout is not None:
+            overrides["timeout"] = timeout
+        return overrides
+    return {}
 
 
 def generate_title(
@@ -94,10 +104,10 @@ def generate_title(
     ``AIAgent._emit_auxiliary_failure`` so the user sees a warning instead
     of silently accumulating untitled sessions.
     """
-    if _should_skip_title_generation(main_runtime):
+    call_overrides = _title_generation_overrides(main_runtime)
+    if call_overrides.pop("skip", False):
         logger.info(
-            "Skipping auto title generation for Claude CLI main runtime; "
-            "configure auxiliary.title_generation.provider explicitly to enable it."
+            "Skipping auto title generation because auxiliary.title_generation.enabled is false."
         )
         return None
 
@@ -114,13 +124,15 @@ def generate_title(
     ]
 
     try:
+        effective_timeout = call_overrides.pop("timeout", timeout)
         response = call_llm(
             task="title_generation",
             messages=messages,
             max_tokens=500,
             temperature=0.3,
-            timeout=timeout,
+            timeout=effective_timeout,
             main_runtime=main_runtime,
+            **call_overrides,
         )
         content = response.choices[0].message.content or ""
         # Strip thinking/reasoning blocks that think-enabled models

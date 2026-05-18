@@ -87,10 +87,10 @@ Auxiliary behavior:
 - Auxiliary Claude CLI clients must be task-scoped.
 - `auxiliary:vision`, `auxiliary:title_generation`, `auxiliary:compression`, etc. must not share one Claude CLI conversation.
 - Title generation must not resume the vision auxiliary session.
-- With Claude CLI main runtime, auto title generation should stay disabled
-  unless `auxiliary.title_generation.provider` is explicitly configured to a
-  cheap provider. Session titles are nonessential and should not spend Opus
-  Max quota by default.
+- With Claude CLI main runtime, `auxiliary.title_generation.provider: auto`
+  should not spend Opus Max quota. The title generator locally downgrades that
+  background title call to Claude CLI Haiku while keeping normal Hermes `auto`
+  behavior for non-Claude-CLI agents.
 
 Reasoning behavior:
 

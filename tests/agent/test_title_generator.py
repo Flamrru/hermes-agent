@@ -210,17 +210,44 @@ class TestGenerateTitle:
         user_content = captured_kwargs["messages"][1]["content"]
         assert len(user_content) < 1100  # 500 + 500 + formatting
 
-    def test_skips_auto_title_for_claude_cli_main_runtime(self):
+    def test_auto_title_for_claude_cli_main_runtime_uses_cheap_cli_model(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Cheap CLI Title"
+
         with patch("agent.title_generator._title_generation_config", return_value={"provider": "auto"}):
-            with patch("agent.title_generator.call_llm") as call_llm_mock:
+            with patch("agent.title_generator.call_llm", return_value=mock_response) as call_llm_mock:
                 title = generate_title(
                     "question",
                     "answer",
                     main_runtime={"provider": "anthropic", "api_mode": "claude_cli"},
                 )
 
-        assert title is None
-        call_llm_mock.assert_not_called()
+        assert title == "Cheap CLI Title"
+        call_llm_mock.assert_called_once()
+        assert call_llm_mock.call_args.kwargs["provider"] == "anthropic"
+        assert call_llm_mock.call_args.kwargs["model"] == "claude-haiku-4-5-20251001"
+
+    def test_auto_title_for_claude_cli_honors_configured_title_model(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Configured CLI Title"
+
+        with patch(
+            "agent.title_generator._title_generation_config",
+            return_value={"provider": "auto", "model": "claude-sonnet-4-6", "timeout": 12},
+        ):
+            with patch("agent.title_generator.call_llm", return_value=mock_response) as call_llm_mock:
+                title = generate_title(
+                    "question",
+                    "answer",
+                    main_runtime={"provider": "anthropic", "api_mode": "claude_cli"},
+                )
+
+        assert title == "Configured CLI Title"
+        assert call_llm_mock.call_args.kwargs["provider"] == "anthropic"
+        assert call_llm_mock.call_args.kwargs["model"] == "claude-sonnet-4-6"
+        assert call_llm_mock.call_args.kwargs["timeout"] == 12
 
     def test_explicit_title_provider_allows_claude_cli_main_runtime(self):
         mock_response = MagicMock()
@@ -237,6 +264,25 @@ class TestGenerateTitle:
 
         assert title == "Cheap Title"
         call_llm_mock.assert_called_once()
+        assert "provider" not in call_llm_mock.call_args.kwargs
+        assert "model" not in call_llm_mock.call_args.kwargs
+
+    def test_non_claude_cli_main_runtime_keeps_normal_auto_behavior(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "OpenAI Title"
+
+        with patch("agent.title_generator._title_generation_config", return_value={"provider": "auto"}):
+            with patch("agent.title_generator.call_llm", return_value=mock_response) as call_llm_mock:
+                title = generate_title(
+                    "question",
+                    "answer",
+                    main_runtime={"provider": "openai", "api_mode": "chat_completions", "model": "gpt-5.5"},
+                )
+
+        assert title == "OpenAI Title"
+        assert "provider" not in call_llm_mock.call_args.kwargs
+        assert "model" not in call_llm_mock.call_args.kwargs
 
     def test_disabled_title_generation_skips_all_runtimes(self):
         with patch("agent.title_generator._title_generation_config", return_value={"enabled": False}):

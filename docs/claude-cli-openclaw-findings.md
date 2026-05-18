@@ -57,12 +57,16 @@ Live test follow-up:
 
 Mitigation added:
 
-- Auto title generation is skipped when the main runtime is
-  `provider=anthropic` + `api_mode=claude_cli` and
-  `auxiliary.title_generation.provider` is left at `auto`/`main`.
-- Users can still opt in by configuring `auxiliary.title_generation.provider`
-  explicitly to a cheap provider.
-- `auxiliary.title_generation.enabled: false` also disables it globally.
+- `auxiliary.title_generation.provider: auto` remains normal Hermes auto for
+  non-Claude-CLI main runtimes, so other agents such as OpenAI GPT coding
+  agents are not globally forced onto Claude.
+- When the current main runtime is `provider=anthropic` + `api_mode=claude_cli`
+  and title generation is left at `auto`/`main`, the title generator locally
+  routes only that cheap background title call to Anthropic/Claude CLI Haiku
+  instead of Opus.
+- `auxiliary.title_generation.model` can override that Claude-CLI title model
+  if needed.
+- `auxiliary.title_generation.enabled: false` disables it globally.
 
 ## Finding 1: Current Hermes Claude CLI Path Was Functionally Working But Wasting Usage
 
