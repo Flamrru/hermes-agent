@@ -260,12 +260,12 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         )
     if agent.api_mode == "claude_cli":
         if agent._claude_cli_runtime is None:
-            from agent.claude_cli_runtime import ClaudeCliRuntime
+            from agent.claude_cli_runtime import ClaudeCliRuntime, resolve_agent_runtime_cwd
 
             agent._claude_cli_runtime = ClaudeCliRuntime(
                 command=getattr(agent, "acp_command", None),
                 args=list(getattr(agent, "acp_args", []) or []),
-                cwd=os.getcwd(),
+                cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
             )

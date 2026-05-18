@@ -6462,7 +6462,8 @@ def test_aiagent_uses_copilot_acp_client():
     assert mock_acp_client.call_args.kwargs["args"] == ["--acp", "--stdio"]
 
 
-def test_aiagent_uses_claude_cli_client():
+def test_aiagent_uses_claude_cli_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
     with (
         patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
         patch("run_agent.check_toolset_requirements", return_value={}),
@@ -6490,6 +6491,28 @@ def test_aiagent_uses_claude_cli_client():
     assert mock_claude_cli_client.call_args.kwargs["api_key"] == "claude-cli"
     assert mock_claude_cli_client.call_args.kwargs["command"] == "/usr/local/bin/claude"
     assert mock_claude_cli_client.call_args.kwargs["args"] == ["--no-session-persistence", "--tools", ""]
+    assert mock_claude_cli_client.call_args.kwargs["cwd"] == str(tmp_path.resolve())
+
+
+def test_aiagent_claude_cli_runtime_uses_terminal_cwd(monkeypatch, tmp_path):
+    monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
+    with (
+        patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
+        patch("run_agent.check_toolset_requirements", return_value={}),
+        patch("agent.claude_cli_runtime.ClaudeCliRuntime") as mock_runtime,
+    ):
+        AIAgent(
+            api_key="claude-cli",
+            base_url="claude-cli://local",
+            provider="anthropic",
+            api_mode="claude_cli",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+        )
+
+    mock_runtime.assert_called_once()
+    assert mock_runtime.call_args.kwargs["cwd"] == str(tmp_path.resolve())
 
 
 def test_quiet_spinner_allowed_with_explicit_print_fn(agent):

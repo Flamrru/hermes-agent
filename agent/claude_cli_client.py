@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
 from typing import Any
 
 from agent.claude_cli_runtime import (
     CLAUDE_CLI_MARKER_BASE_URL,
     ClaudeCliRuntime,
-    _normalize_claude_cli_model,
+    resolve_agent_runtime_cwd,
     resolve_claude_cli_args,
     resolve_claude_cli_command,
 )
@@ -87,7 +85,7 @@ class ClaudeCLIClient:
         self._default_headers = dict(default_headers or {})
         self._command = command or _resolve_command()
         self._args = list(args if args is not None else _resolve_args())
-        self._cwd = str(Path(cwd or os.getcwd()).resolve())
+        self._cwd = resolve_agent_runtime_cwd(cwd)
         self.chat = _ClaudeCLIChatNamespace(self)
         self.is_closed = False
         self._runtime = ClaudeCliRuntime(

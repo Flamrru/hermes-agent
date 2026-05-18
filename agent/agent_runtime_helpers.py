@@ -25,7 +25,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
 import re
 import time
 from datetime import datetime
@@ -1020,7 +1019,7 @@ def try_recover_primary_transport(
             agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
             agent.client = None
         elif agent.api_mode == "claude_cli":
-            from agent.claude_cli_runtime import ClaudeCliRuntime
+            from agent.claude_cli_runtime import ClaudeCliRuntime, resolve_agent_runtime_cwd
 
             agent.client = None
             agent._anthropic_client = None
@@ -1030,7 +1029,7 @@ def try_recover_primary_transport(
             agent._claude_cli_runtime = ClaudeCliRuntime(
                 command=agent.acp_command,
                 args=list(agent.acp_args or []),
-                cwd=os.getcwd(),
+                cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
             )
@@ -1207,7 +1206,7 @@ def restore_primary_runtime(agent) -> bool:
             agent._is_anthropic_oauth = rt["is_anthropic_oauth"]
             agent.client = None
         elif agent.api_mode == "claude_cli":
-            from agent.claude_cli_runtime import ClaudeCliRuntime
+            from agent.claude_cli_runtime import ClaudeCliRuntime, resolve_agent_runtime_cwd
 
             agent.client = None
             agent._anthropic_client = None
@@ -1217,7 +1216,7 @@ def restore_primary_runtime(agent) -> bool:
             agent._claude_cli_runtime = ClaudeCliRuntime(
                 command=agent.acp_command,
                 args=list(agent.acp_args or []),
-                cwd=os.getcwd(),
+                cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
             )
@@ -1735,7 +1734,9 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         return client
     if agent.provider == "claude-cli" or str(client_kwargs.get("base_url", "")).startswith("claude-cli://"):
         from agent.claude_cli_client import ClaudeCLIClient
+        from agent.claude_cli_runtime import resolve_agent_runtime_cwd
 
+        client_kwargs.setdefault("cwd", resolve_agent_runtime_cwd())
         client = ClaudeCLIClient(**client_kwargs)
         _ra().logger.info(
             "Claude CLI client created (%s, shared=%s) %s",
@@ -1956,10 +1957,12 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         if api_mode == "claude_cli":
             from agent.claude_cli_runtime import (
                 ClaudeCliRuntime,
+                resolve_agent_runtime_cwd,
                 resolve_claude_cli_args,
                 resolve_claude_cli_command,
             )
 
+            runtime_cwd = resolve_agent_runtime_cwd()
             agent.api_key = api_key or "claude-cli"
             agent._anthropic_client = None
             agent._is_anthropic_oauth = False
@@ -1971,11 +1974,12 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
                 "base_url": "",
                 "command": agent.acp_command,
                 "args": list(agent.acp_args or []),
+                "cwd": runtime_cwd,
             }
             agent._claude_cli_runtime = ClaudeCliRuntime(
                 command=agent.acp_command,
                 args=list(agent.acp_args or []),
-                cwd=os.getcwd(),
+                cwd=runtime_cwd,
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
             )

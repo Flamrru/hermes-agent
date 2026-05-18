@@ -758,7 +758,7 @@ def init_agent(
     _provider_timeout = get_provider_request_timeout(agent.provider, agent.model)
 
     if agent.api_mode == "claude_cli":
-        from agent.claude_cli_runtime import ClaudeCliRuntime
+        from agent.claude_cli_runtime import ClaudeCliRuntime, resolve_agent_runtime_cwd
 
         agent.api_key = api_key or "claude-cli"
         agent.base_url = base_url or ""
@@ -768,11 +768,12 @@ def init_agent(
             "base_url": agent.base_url,
             "command": agent.acp_command,
             "args": list(agent.acp_args or []),
+            "cwd": resolve_agent_runtime_cwd(),
         }
         agent._claude_cli_runtime = ClaudeCliRuntime(
             command=agent.acp_command,
             args=list(agent.acp_args or []),
-            cwd=os.getcwd(),
+            cwd=resolve_agent_runtime_cwd(),
             session_key=agent._gateway_session_key,
             session_id=session_id,
         )

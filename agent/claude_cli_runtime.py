@@ -119,6 +119,18 @@ def resolve_claude_cli_args() -> list[str]:
     return []
 
 
+def resolve_agent_runtime_cwd(default: str | None = None) -> str:
+    """Return the workspace cwd used by subprocess-backed model runtimes."""
+    raw = os.getenv("TERMINAL_CWD") or os.getenv("MESSAGING_CWD") or default or os.getcwd()
+    try:
+        path = Path(os.path.expanduser(os.path.expandvars(str(raw)))).resolve()
+        if path.is_dir():
+            return str(path)
+    except Exception:
+        pass
+    return str(Path(default or os.getcwd()).resolve())
+
+
 def build_claude_cli_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     for key in list(env.keys()):
