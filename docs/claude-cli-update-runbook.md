@@ -474,3 +474,72 @@ The full-suite failures are broad upstream/local-environment failures
 (Discord mocks, systemd/gateway-service tests, LSP, file/process/zombie tests,
 provider/plugin catalog checks). They are not concentrated in the Claude CLI
 runtime, title, cronjob, X Search, Kanban, browser, or context-management path.
+
+## Private Patch Inventory
+
+This branch intentionally keeps the Claude Code CLI path small and Hermes-like:
+Hermes still builds the prompts, tools, memory, skills, browser, title, and
+context machinery; the private patch only swaps the Anthropic execution
+transport to Claude Code CLI where possible.
+
+Protect these files during update/rebase conflict resolution:
+
+```text
+agent/claude_cli_runtime.py
+agent/auxiliary_client.py
+agent/title_generator.py
+run_agent.py
+gateway/run.py
+tests/agent/test_claude_cli_runtime.py
+tests/agent/test_title_generator.py
+tests/gateway/test_title_failure_callback.py
+tests/run_agent/test_provider_parity.py
+tests/cli/test_cwd_env_respect.py
+tests/hermes_cli/test_claude_cli_runtime_provider.py
+tests/cron/test_cron_script.py
+docs/claude-cli-update-runbook.md
+```
+
+Core invariants:
+
+- Main Claude turns use Claude CLI with Hermes' system prompt passed through
+  `--system-prompt`.
+- Follow-ups use Claude CLI `--resume` and send only the new Hermes message
+  delta.
+- Hermes MCP tools are exposed through the Claude CLI MCP bridge.
+- Browser/vision sends images as local hydrated files (`cli_images=1`), not
+  raw base64 prompt bloat.
+- Title generation is tool-less (`tools=0`), cheap-model, timeout-bounded, and
+  never posts failure text to Telegram.
+- Reasoning levels map to Claude CLI `--effort`; `xhigh` is a compatibility
+  alias for `max`.
+- Runtime cwd comes from canonical `config.yaml` `terminal.cwd`, currently
+  `/Users/dio/clawd`; do not reintroduce deprecated `MESSAGING_CWD`.
+- Private pushes go to `private` only.
+
+## Local Hermes Health Skill
+
+A local personal skill was added for future agents:
+
+```text
+/Users/dio/.hermes/skills/devops/hermes-claude-cli-health/SKILL.md
+/Users/dio/.hermes/skills/devops/hermes-claude-cli-health/scripts/claude_cli_health.py
+```
+
+Use it when the user asks if Claude CLI routing is still cheap/healthy after an
+update, restart, or long run. The bundled script summarizes recent logs:
+
+```bash
+python ~/.hermes/skills/devops/hermes-claude-cli-health/scripts/claude_cli_health.py --entries 40
+```
+
+Latest sample after the 2026-05-20 restart:
+
+```text
+recent_requests=2 recent_responses=2
+mode: resume=2 fresh=0
+delta_gt_1=0 context_changed=1 prefix_changed=0
+tokens: prompt=19 completion=380 cached=143618 cache_write=30049
+cache_share_rough=82.7%
+status=healthy
+```
