@@ -416,3 +416,61 @@ prefix_changed=False
 The full capability test used terminal, file read/write/search, browser,
 browser vision, skills, and cron-list paths through Hermes MCP. The follow-up
 resumed the same Claude CLI session without full-history replay.
+
+## Post-Rebase Audit 2026-05-20
+
+After rebasing `codex/claude-cli-provider`, the live Telegram session continued
+through Claude CLI. Log shape from the user's post-rebase browser tests:
+
+```text
+mode=resume
+delta_messages=1
+context_changed=False
+prefix_changed=False
+cli_images=1
+```
+
+Observed live behavior:
+
+- Main Claude CLI session resumed instead of replaying full history.
+- Browser navigation and browser vision worked end-to-end.
+- Vision used hydrated image files (`cli_images=1`), not raw base64 prompt bloat.
+- Telegram sent the browser screenshot; one oversized screenshot hit
+  `photo_invalid_dimensions`, then Hermes fell back to document upload.
+- Title generation used the Claude CLI auxiliary path with `tools=0`; no
+  user-visible title error appeared in Telegram.
+
+Rebase caveat:
+
+- The currently running gateway process was started before the final import
+  validation and logged import warnings for `tools.cronjob_tools` and
+  `tools.x_search_tool`. The rebased checkout now imports both cleanly, but a
+  gateway restart is required before the live process reloads that fixed tool
+  registry state.
+
+Focused validation after rebase:
+
+```text
+157 passed
+350 passed, 1 skipped
+44 passed
+py_compile OK for Claude CLI, title, gateway, cron, and xAI files
+```
+
+Covered areas:
+
+- Claude CLI runtime, fresh/resume binding, cwd, reasoning, and provider parity.
+- Title generation callback behavior.
+- Cron jobs, cronjob tool, and Kanban core functionality.
+- X Search and tool registry imports.
+
+Full non-integration suite status on this workstation:
+
+```text
+24552 passed, 84 skipped, 122 failed
+```
+
+The full-suite failures are broad upstream/local-environment failures
+(Discord mocks, systemd/gateway-service tests, LSP, file/process/zombie tests,
+provider/plugin catalog checks). They are not concentrated in the Claude CLI
+runtime, title, cronjob, X Search, Kanban, browser, or context-management path.
