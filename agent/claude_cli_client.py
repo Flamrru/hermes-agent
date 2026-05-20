@@ -7,6 +7,7 @@ from typing import Any
 from agent.claude_cli_runtime import (
     CLAUDE_CLI_MARKER_BASE_URL,
     ClaudeCliRuntime,
+    _normalize_claude_cli_model,
     resolve_agent_runtime_cwd,
     resolve_claude_cli_args,
     resolve_claude_cli_command,
