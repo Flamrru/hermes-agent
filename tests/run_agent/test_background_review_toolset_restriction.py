@@ -13,6 +13,7 @@ runtime via a thread-local whitelist on the existing
 that caused the prefix-cache miss.
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -133,6 +134,39 @@ def test_background_review_installs_thread_local_whitelist():
     assert "delegate_task" not in whitelist
     assert "web_search" not in whitelist
     assert "execute_code" not in whitelist
+
+
+def test_background_review_limits_claude_cli_runtime_enabled_tools():
+    """Claude CLI forks keep full schema for cache parity but narrow MCP exposure."""
+    import run_agent
+    from hermes_cli import plugins as _plugins
+
+    captured = {}
+
+    def _capture_whitelist(whitelist, deny_msg_fmt=None):
+        captured["whitelist"] = set(whitelist)
+        raise RuntimeError("stop after capturing whitelist")
+
+    agent = _make_agent_stub(run_agent.AIAgent)
+
+    def _init_with_cli_runtime(self, *args, **kwargs):
+        runtime = SimpleNamespace(enabled_tools=[])
+        self._claude_cli_runtime = runtime
+        captured["runtime"] = runtime
+
+    with patch.object(run_agent.AIAgent, "__init__", _init_with_cli_runtime), \
+         patch.object(_plugins, "set_thread_tool_whitelist", _capture_whitelist), \
+         patch("threading.Thread", _SyncThread):
+        agent._spawn_background_review(
+            messages_snapshot=[],
+            review_memory=True,
+            review_skills=True,
+        )
+
+    assert set(captured["runtime"].enabled_tools) == captured["whitelist"]
+    assert "memory" in captured["runtime"].enabled_tools
+    assert "skill_manage" in captured["runtime"].enabled_tools
+    assert "terminal" not in captured["runtime"].enabled_tools
 
 
 def test_background_review_agent_tools_are_limited():

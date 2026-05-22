@@ -33,7 +33,7 @@ CLAUDE_CLI_MARKER_BASE_URL = "claude-cli://local"
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _SESSION_FILE_NAME = "claude_cli_sessions.json"
-_RUNTIME_CONTRACT_VERSION = "system-prompt-v2"
+_RUNTIME_CONTRACT_VERSION = "system-prompt-v3-native-tools-disabled"
 
 logger = logging.getLogger(__name__)
 
@@ -822,6 +822,12 @@ class ClaudeCliRuntime:
         command = self._ensure_flag(command, "--include-partial-messages")
         command = self._ensure_flag(command, "--verbose")
         command = self._ensure_flag_value(command, "--setting-sources", "user")
+        # Hermes owns tools and skills. Claude Code is only the local transport;
+        # disabling its native toolset prevents invisible Read/Write/Edit/Bash
+        # calls that bypass Hermes' MCP loop and Telegram tool progress.
+        command = self._remove_flag_value(command, "--tools")
+        command = self._ensure_flag_value(command, "--tools", "")
+        command = self._ensure_flag(command, "--disable-slash-commands")
         command = self._ensure_flag_value(command, "--model", model)
         if effort is not None:
             command = self._remove_flag_value(command, "--effort")

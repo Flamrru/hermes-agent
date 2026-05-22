@@ -12,7 +12,7 @@ from typing import Any
 
 logger = logging.getLogger("hermes.mcp_tools_serve")
 
-_AGENT_LOOP_TOOLS = {"todo", "memory", "session_search", "delegate_task"}
+_AGENT_LOOP_ONLY_TOOLS = {"todo", "session_search", "delegate_task"}
 
 
 def _load_enabled_tool_names() -> set[str] | None:
@@ -41,7 +41,7 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
         name = fn.get("name")
         if not isinstance(name, str) or not name:
             continue
-        if name in _AGENT_LOOP_TOOLS:
+        if name in _AGENT_LOOP_ONLY_TOOLS:
             continue
         if enabled_names is not None and name not in enabled_names:
             continue
@@ -76,6 +76,42 @@ def _tool_preview(name: str, arguments: dict[str, Any]) -> str:
         return json.dumps(args, ensure_ascii=False, sort_keys=True)[:500]
     except Exception:
         return str(args)[:500]
+
+
+def _call_memory_tool(arguments: dict[str, Any]) -> str:
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        mem_cfg = cfg.get("memory", {}) if isinstance(cfg, dict) else {}
+    except Exception:
+        mem_cfg = {}
+
+    if isinstance(mem_cfg, dict) and mem_cfg.get("memory_enabled") is False:
+        return json.dumps({"success": False, "error": "Memory is disabled in config."}, ensure_ascii=False)
+
+    from tools.memory_tool import MemoryStore, memory_tool
+
+    def _cfg_int(name: str, default: int) -> int:
+        if not isinstance(mem_cfg, dict):
+            return default
+        try:
+            return int(mem_cfg.get(name, default))
+        except (TypeError, ValueError):
+            return default
+
+    store = MemoryStore(
+        memory_char_limit=_cfg_int("memory_char_limit", 2200),
+        user_char_limit=_cfg_int("user_char_limit", 1375),
+    )
+    store.load_from_disk()
+    return memory_tool(
+        action=str(arguments.get("action") or ""),
+        target=str(arguments.get("target") or "memory"),
+        content=arguments.get("content"),
+        old_text=arguments.get("old_text"),
+        store=store,
+    )
 
 
 def _emit_progress(event: str, name: str, arguments: dict[str, Any] | None = None, **extra: Any) -> None:
@@ -134,7 +170,7 @@ async def main() -> None:
                     text=json.dumps({"error": f"Tool '{name}' is not enabled"}),
                 )
             ]
-        if name in _AGENT_LOOP_TOOLS:
+        if name in _AGENT_LOOP_ONLY_TOOLS:
             return [
                 types.TextContent(
                     type="text",
@@ -147,14 +183,17 @@ async def main() -> None:
         start = time.time()
         is_error = False
         try:
-            result = handle_function_call(
-                name,
-                arguments,
-                task_id=os.getenv("HERMES_CLAUDE_CLI_MCP_TASK_ID") or None,
-                session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
-                user_task=os.getenv("HERMES_CLAUDE_CLI_MCP_USER_TASK") or None,
-                enabled_tools=sorted(enabled) if enabled is not None else None,
-            )
+            if name == "memory":
+                result = _call_memory_tool(arguments)
+            else:
+                result = handle_function_call(
+                    name,
+                    arguments,
+                    task_id=os.getenv("HERMES_CLAUDE_CLI_MCP_TASK_ID") or None,
+                    session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
+                    user_task=os.getenv("HERMES_CLAUDE_CLI_MCP_USER_TASK") or None,
+                    enabled_tools=sorted(enabled) if enabled is not None else None,
+                )
         except Exception as exc:
             is_error = True
             result = {"error": f"Error executing tool '{name}': {exc}"}

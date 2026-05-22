@@ -131,6 +131,13 @@ Hermes behavior:
 
 - Keep Hermes tool routing intact.
 - MCP tool calls should still flow through Hermes' intended tool loop.
+- Claude Code's native toolset and slash-command skills must stay disabled
+  (`--tools ""` and `--disable-slash-commands`). Claude CLI is only the local
+  model transport; filesystem/shell/browser actions must happen through Hermes
+  MCP so Telegram/API tool progress and Hermes approvals remain authoritative.
+- Built-in persistent memory (`memory`) must remain callable through the
+  Claude CLI MCP bridge; background review forks should expose only memory/skill
+  tools even if they keep the parent tool schema for prompt-cache parity.
 - Claude CLI MCP tool calls must bridge `tool.started`/`tool.completed` back
   into Hermes' existing `tool_progress_callback`, so Telegram/API-style tool
   progress stays visible without patching individual tools.
@@ -481,6 +488,49 @@ This branch intentionally keeps the Claude Code CLI path small and Hermes-like:
 Hermes still builds the prompts, tools, memory, skills, browser, title, and
 context machinery; the private patch only swaps the Anthropic execution
 transport to Claude Code CLI where possible.
+
+## Branch/Update Interpretation For Agents
+
+Do not use a stale local `main` branch to decide whether the install is
+updatable. The active private branch is:
+
+```text
+codex/claude-cli-provider
+```
+
+Correct orientation commands:
+
+```bash
+git branch --show-current
+git status --short
+git fetch origin main
+git fetch private codex/claude-cli-provider
+git rev-list --left-right --count HEAD...origin/main
+git rev-list --left-right --count HEAD...private/codex/claude-cli-provider
+hermes --version
+```
+
+Interpretation:
+
+- `origin` is upstream NousResearch.
+- `private` is the private remote for this branch.
+- If `HEAD...private/codex/claude-cli-provider` is `0 0`, the private branch is
+  pushed.
+- If `origin/main` is ahead, there is an upstream update, but it must be applied
+  by controlled rebase, not plain `hermes update`.
+- `hermes --version` may report "N commits behind"; that is an upstream install
+  hint, not a statement that the private branch is disposable.
+- A dirty tree blocks update until the local changes are inspected and either
+  committed or consciously stashed.
+
+2026-05-22 dirty patch family to preserve:
+
+- Disable Claude Code native tools and slash commands (`--tools ""`,
+  `--disable-slash-commands`).
+- Runtime contract `system-prompt-v3-native-tools-disabled`.
+- Hermes `memory` callable through the Claude CLI MCP bridge.
+- Background-review Claude CLI runtime restricted to memory/skill tools.
+- Corresponding tests and docs.
 
 Protect these files during update/rebase conflict resolution:
 

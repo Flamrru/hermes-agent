@@ -815,6 +815,8 @@ def _run_review_in_thread(
                     quiet_mode=True,
                 )
             }
+            if getattr(review_agent, "_claude_cli_runtime", None) is not None:
+                review_agent._claude_cli_runtime.enabled_tools = sorted(review_whitelist)
             set_thread_tool_whitelist(
                 review_whitelist,
                 deny_msg_fmt=(

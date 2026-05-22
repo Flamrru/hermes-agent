@@ -7,7 +7,11 @@ from unittest.mock import patch
 import pytest
 
 from agent.claude_cli_client import ClaudeCLIClient, _normalize_claude_cli_model
-from agent.claude_cli_runtime import ClaudeCliRuntime, build_claude_cli_subprocess_env
+from agent.claude_cli_runtime import (
+    _RUNTIME_CONTRACT_VERSION,
+    ClaudeCliRuntime,
+    build_claude_cli_subprocess_env,
+)
 
 
 def test_normalize_claude_cli_model_strips_anthropic_prefix_and_dots():
@@ -47,7 +51,8 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__hermes__*"
     assert "--session-id" in cmd
     assert "--resume" not in cmd
-    assert "--tools" not in cmd
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert "--disable-slash-commands" in cmd
     assert "--system-prompt" in cmd
     system_prompt = cmd[cmd.index("--system-prompt") + 1]
     assert "stable system" in system_prompt
@@ -88,6 +93,41 @@ def test_runtime_omits_mcp_for_toolless_calls(tmp_path, monkeypatch):
     assert "--mcp-config" not in cmd
     assert "--strict-mcp-config" not in cmd
     assert "--allowedTools" not in cmd
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert "--disable-slash-commands" in cmd
+
+
+def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=["--tools", "default"],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+    )
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use a tool if needed"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+        )
+
+    cmd = captured["cmd"]
+    assert cmd.count("--tools") == 1
+    assert cmd[cmd.index("--tools") + 1] == ""
+    assert "--disable-slash-commands" in cmd
+    assert cmd[cmd.index("--allowedTools") + 1] == "mcp__hermes__*"
 
 
 def test_runtime_translates_reasoning_effort_to_claude_cli_flag(tmp_path, monkeypatch):
@@ -442,6 +482,46 @@ def test_runtime_contract_change_starts_fresh_session(tmp_path, monkeypatch):
     assert "second" in calls[1]["input"]
 
 
+def test_runtime_old_native_tool_contract_starts_fresh_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    assert _RUNTIME_CONTRACT_VERSION != "system-prompt-v2"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"},
+    ]
+    runtime._save_binding(
+        {
+            "session_id": "old-native-tools-sess",
+            "sent_message_count": 2,
+            "prefix_hash": runtime._messages_hash(messages[:2]),
+            "context_hash": runtime._context_hash(model="sonnet", messages=messages, tools=[]),
+            "runtime_contract_version": "system-prompt-v2",
+        }
+    )
+
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        runtime.complete(model="sonnet", messages=messages, tools=[])
+
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "--system-prompt" in calls[0]["cmd"]
+    assert "first" in calls[0]["input"]
+    assert "second" in calls[0]["input"]
+
+
 def test_runtime_context_change_still_resumes_session(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     calls = []
@@ -753,7 +833,7 @@ def test_mcp_tool_definitions_exclude_hermes_agent_loop_tools(monkeypatch):
 
     names = {tool["name"] for tool in mcp_tools_serve._mcp_tool_definitions()}
 
-    assert names == {"read_file"}
+    assert names == {"read_file", "memory"}
 
 
 def test_mcp_tool_definitions_honor_enabled_tool_filter(monkeypatch):
