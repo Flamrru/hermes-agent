@@ -135,6 +135,12 @@ _HARDLINE_BLOCK = [
     "{ poweroff; }",
     "true && (reboot)",
     "echo hi; { reboot; }",
+    # Claude Code project state must not be mutated through terminal.
+    "echo x > ~/.claude/projects/-Users-dio-Clawd/memory/feedback.md",
+    "cat key >> $HOME/.claude/projects/-Users-dio-Clawd/session.jsonl",
+    "echo x | tee /Users/dio/.claude/projects/-Users-dio-Clawd/memory/feedback.md",
+    "mkdir -p ~/.claude/projects/-Users-dio-Clawd/memory",
+    "sed -i '' 's/a/b/' ~/.claude/projects/-Users-dio-Clawd/memory/MEMORY.md",
 ]
 
 
@@ -199,6 +205,11 @@ _HARDLINE_ALLOW = [
     "npm run build",
     "sudo apt update",
     "curl https://example.com | head",
+    # Read-only inspection of Claude Code state is not a hardline mutation.
+    "cat ~/.claude/projects/-Users-dio-Clawd/session.jsonl",
+    "rg feedback ~/.claude/projects",
+    "echo ~/.claude/projects/-Users-dio-Clawd",
+    "ls /Users/dio/.claude/projects",
 ]
 
 

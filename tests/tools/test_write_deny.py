@@ -112,6 +112,17 @@ class TestWriteDenyPrefixes:
         with patch.object(_fs, "build_write_denied_prefixes", _patched):
             assert _is_write_denied(target) is True
 
+    def test_claude_projects_prefix(self):
+        path = os.path.join(
+            str(Path.home()),
+            ".claude",
+            "projects",
+            "-Users-dio-Clawd",
+            "memory",
+            "feedback_brevity.md",
+        )
+        assert _is_write_denied(path) is True
+
 
 class TestWriteAllowed:
     def test_tmp_file(self):

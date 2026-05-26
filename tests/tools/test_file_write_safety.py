@@ -24,6 +24,17 @@ class TestStaticDenyList:
     def test_etc_shadow_is_denied(self):
         assert _is_write_denied("/etc/shadow") is True
 
+    def test_claude_project_memory_is_denied(self):
+        target = (
+            Path.home()
+            / ".claude"
+            / "projects"
+            / "-Users-dio-Clawd"
+            / "memory"
+            / "feedback_brevity.md"
+        )
+        assert _is_write_denied(str(target)) is True
+
 
 class TestSafeWriteRoot:
     """HERMES_WRITE_SAFE_ROOT should sandbox writes to a specific subtree."""

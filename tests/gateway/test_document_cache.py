@@ -155,6 +155,8 @@ class TestSupportedDocumentTypes:
             ".pdf",
             ".md",
             ".txt",
+            ".html",
+            ".htm",
             ".zip",
             ".doc",
             ".docx",

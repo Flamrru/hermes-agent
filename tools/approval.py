@@ -228,6 +228,10 @@ _HERMES_CONFIG_PATH = (
 )
 _PROJECT_ENV_PATH = r'(?:(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*\.env(?:\.[^/\s"\'`]+)*)'
 _PROJECT_CONFIG_PATH = r'(?:(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*config\.yaml)'
+_CLAUDE_PROJECTS_PATH = (
+    r'(?:(?:~|\$home|\$\{home\}|/users/[^/\s"\'`]+)'
+    r'/\.claude/projects(?:/|$))'
+)
 _SHELL_RC_FILES = (
     r'(?:~|\$home|\$\{home\})/\.'
     r'(?:bashrc|zshrc|profile|bash_profile|zprofile)\b'
@@ -401,6 +405,16 @@ HARDLINE_PATTERNS = [
     (_CMDPOS + r'init\s+[06]\b', "init 0/6 (shutdown/reboot)"),
     (_CMDPOS + r'systemctl\s+(poweroff|reboot|halt|kexec)\b', "systemctl poweroff/reboot"),
     (_CMDPOS + r'telinit\s+[06]\b', "telinit 0/6 (shutdown/reboot)"),
+    (rf'>>?\s*["\']?{_CLAUDE_PROJECTS_PATH}', "write Claude Code project state via redirection"),
+    (rf'\btee\b[^\n]*{_CLAUDE_PROJECTS_PATH}', "write Claude Code project state via tee"),
+    (
+        _CMDPOS + rf'(?:mkdir|touch|cp|mv|install|rm)\b[^\n]*{_CLAUDE_PROJECTS_PATH}',
+        "mutate Claude Code project state",
+    ),
+    (
+        _CMDPOS + rf'sed\b[^\n]*(?:-[^\s]*i|--in-place\b)[^\n]*{_CLAUDE_PROJECTS_PATH}',
+        "edit Claude Code project state via sed",
+    ),
 ]
 
 # Pre-compiled variant used by the hot-path matcher. Building these at module
