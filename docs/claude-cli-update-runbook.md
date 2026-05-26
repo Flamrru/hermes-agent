@@ -593,3 +593,58 @@ tokens: prompt=19 completion=380 cached=143618 cache_write=30049
 cache_share_rough=82.7%
 status=healthy
 ```
+
+## 2026-05-26 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`8b69ec03a` (`feat(mcp): Nous-approved MCP catalog with interactive picker`).
+The private branch was force-pushed only to `private/codex/claude-cli-provider`
+at `123048727`.
+
+Safety anchors created before rebasing:
+
+```text
+backup/claude-cli-provider-before-rebase-20260526-224947
+backup/claude-cli-provider-with-local-safety-20260526-224947
+```
+
+The working tree had a local safety patch before the rebase; it was preserved
+as `Protect Claude Code state and HTML documents`. It adds `.html/.htm`
+document injection support and blocks Hermes writes/terminal mutations into
+`~/.claude/projects`.
+
+Conflicts resolved:
+
+- `agent/background_review.py`: kept upstream `enabled_toolsets` /
+  `disabled_toolsets` propagation and preserved private
+  `gateway_session_key=review_gateway_session_key`.
+- `tests/agent/test_auxiliary_client.py`: kept upstream aux cache isolation and
+  private cleanup behavior via `_reset_aux_unhealthy_cache()`.
+- `gateway/run.py`: kept upstream `_send_or_update_status_coro()` and preserved
+  `_title_failure_callback_for_agent()` so Claude CLI title failures remain
+  non-user-visible.
+- `agent/file_safety.py`: kept upstream `.config/gcloud` deny prefix and
+  private `.claude/projects` deny prefix.
+
+Post-rebase invariants checked:
+
+- Claude CLI command still enforces `--tools ""` and
+  `--disable-slash-commands`.
+- Claude CLI MCP still uses `--allowedTools mcp__hermes__*`.
+- Runtime contract remains `system-prompt-v3-native-tools-disabled`.
+- Hermes `memory` remains callable through the Claude CLI MCP bridge.
+- Background-review Claude CLI runtime still narrows enabled tools to the
+  memory/skills whitelist.
+
+Validation run:
+
+```text
+py_compile touched runtime/gateway files: passed
+focused Claude CLI/Gateway/MCP/File Safety tests: 546 passed
+background-review/run-agent/provider bridge tests: 370 passed
+git diff --check: passed
+```
+
+Note: `hermes-claude-cli-health` still reported `needs-review` immediately
+after the rebase because it reads old live logs from before a gateway restart;
+that was not treated as a post-rebase runtime failure.
