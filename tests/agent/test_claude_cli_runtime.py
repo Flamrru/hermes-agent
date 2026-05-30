@@ -794,6 +794,45 @@ def test_runtime_raises_with_cli_stderr(tmp_path, monkeypatch):
             runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
 
 
+def test_runtime_accepts_nonzero_exit_with_valid_result(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=1,
+            stdout='{"type":"result","result":"valid answer","session_id":"sess-1"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with caplog.at_level(logging.WARNING, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+            response = runtime.complete(
+                model="sonnet",
+                messages=[{"role": "user", "content": "hello"}],
+                tools=[],
+            )
+
+    assert response.choices[0].message.content == "valid answer"
+    assert "accepting parsed stdout" in caplog.text
+
+
+def test_runtime_rejects_nonzero_exit_with_error_result(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=1,
+            stdout='{"type":"result","result":"Not logged in","is_error":true}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        with pytest.raises(RuntimeError, match="Not logged in"):
+            runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
+
+
 def test_legacy_openai_facade_uses_runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
 

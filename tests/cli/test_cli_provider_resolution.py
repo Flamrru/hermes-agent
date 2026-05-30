@@ -200,6 +200,35 @@ def test_runtime_resolution_rebuilds_agent_on_routing_change(monkeypatch):
     assert shell.api_mode == "codex_responses"
 
 
+def test_claude_cli_runtime_allows_empty_base_url(monkeypatch, capsys):
+    cli = _import_cli()
+
+    def _runtime_resolve(**kwargs):
+        return {
+            "provider": "anthropic",
+            "api_mode": "claude_cli",
+            "base_url": "",
+            "api_key": "claude-cli",
+            "command": "claude",
+            "args": [],
+            "runtime": "claude-cli",
+            "source": "process",
+        }
+
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider", _runtime_resolve)
+    monkeypatch.setattr("hermes_cli.runtime_provider.format_runtime_provider_error", lambda exc: str(exc))
+
+    shell = cli.HermesCLI(model="claude-opus-4-7", compact=True, max_turns=1)
+
+    assert shell._ensure_runtime_credentials() is True
+    assert shell.provider == "anthropic"
+    assert shell.api_mode == "claude_cli"
+    assert shell.base_url == ""
+    assert shell.api_key == "claude-cli"
+    assert shell.acp_command == "claude"
+    assert "empty base URL" not in capsys.readouterr().out
+
+
 def test_cli_turn_routing_uses_primary_when_disabled(monkeypatch):
     cli = _import_cli()
     shell = cli.HermesCLI(model="gpt-5", compact=True, max_turns=1)

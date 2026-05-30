@@ -770,6 +770,13 @@ class ClaudeCliRuntime:
 
         output = self._parse_cli_output(proc.stdout or "", stream_callback=stream_callback)
         if proc.returncode != 0:
+            if output.get("result") and not output.get("is_error") and not (proc.stderr or "").strip():
+                logger.warning(
+                    "Claude CLI exited with code %s after producing a result; "
+                    "accepting parsed stdout as successful response",
+                    proc.returncode,
+                )
+                return output, output.get("session_id") or resume_session_id or fresh_session_id
             detail = (proc.stderr or "").strip() or output.get("result") or f"exit code {proc.returncode}"
             raise RuntimeError(f"Claude CLI request failed: {detail}")
         if output.get("is_error"):

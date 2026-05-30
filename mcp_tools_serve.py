@@ -134,6 +134,35 @@ def _emit_progress(event: str, name: str, arguments: dict[str, Any] | None = Non
         logger.debug("Could not write Claude CLI MCP progress event: %s", exc)
 
 
+def _install_tool_activity_progress(name: str, arguments: dict[str, Any]):
+    """Forward long-running tool heartbeats into the Claude CLI progress pipe."""
+    try:
+        from tools.environments.base import set_activity_callback
+    except Exception:
+        return lambda: None
+
+    def _activity_callback(desc: str) -> None:
+        _emit_progress(
+            "tool.activity",
+            name,
+            arguments,
+            description=desc,
+        )
+
+    try:
+        set_activity_callback(_activity_callback)
+    except Exception:
+        return lambda: None
+
+    def _clear() -> None:
+        try:
+            set_activity_callback(None)
+        except Exception:
+            pass
+
+    return _clear
+
+
 async def main() -> None:
     try:
         from mcp.server.lowlevel import NotificationOptions, Server
@@ -180,6 +209,7 @@ async def main() -> None:
         from model_tools import handle_function_call
 
         _emit_progress("tool.started", name, arguments)
+        clear_activity_progress = _install_tool_activity_progress(name, arguments)
         start = time.time()
         is_error = False
         try:
@@ -198,6 +228,7 @@ async def main() -> None:
             is_error = True
             result = {"error": f"Error executing tool '{name}': {exc}"}
         finally:
+            clear_activity_progress()
             _emit_progress(
                 "tool.completed",
                 name,

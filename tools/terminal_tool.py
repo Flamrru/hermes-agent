@@ -48,6 +48,7 @@ from typing import Optional, Dict, Any, List
 from utils import env_var_enabled
 
 logger = logging.getLogger(__name__)
+_missing_cwd_warned = False
 
 
 # ---------------------------------------------------------------------------
@@ -1193,18 +1194,19 @@ def _parse_env_var(name: str, default: str, converter: Any = int, type_label: st
         )
 
 
-def _safe_getcwd() -> str:
-    """Return the current working directory, tolerating a deleted CWD.
+def _safe_getcwd(fallback: str) -> str:
+    global _missing_cwd_warned
 
-    ``os.getcwd()`` raises FileNotFoundError when the process's working
-    directory has been removed out from under it (e.g. a scratch workspace
-    that was cleaned up mid-session). Fall back to TERMINAL_CWD, then the
-    user's home directory, so terminal setup never crashes on a stale CWD.
-    """
     try:
         return os.getcwd()
     except FileNotFoundError:
-        return os.getenv("TERMINAL_CWD") or os.path.expanduser("~")
+        if not _missing_cwd_warned:
+            logger.warning(
+                "Current working directory no longer exists; using fallback cwd %r",
+                fallback,
+            )
+            _missing_cwd_warned = True
+        return fallback
 
 
 # Path prefixes that identify a *host* working directory which cannot exist
@@ -1290,8 +1292,9 @@ def _get_env_config() -> Dict[str, Any]:
     # Default cwd: local uses the host's current directory, ssh uses the
     # remote home, and everything else starts in the backend's default
     # root-like cwd.
+    host_fallback_cwd = str(Path.home())
     if env_type == "local":
-        default_cwd = _safe_getcwd()
+        default_cwd = _safe_getcwd(host_fallback_cwd)
     elif env_type == "ssh":
         default_cwd = "~"
     else:
@@ -1306,7 +1309,7 @@ def _get_env_config() -> Dict[str, Any]:
         cwd = os.path.expanduser(cwd)
     host_cwd = None
     if env_type == "docker" and mount_docker_cwd:
-        docker_cwd_source = os.getenv("TERMINAL_CWD") or _safe_getcwd()
+        docker_cwd_source = os.getenv("TERMINAL_CWD") or _safe_getcwd(host_fallback_cwd)
         candidate = os.path.abspath(os.path.expanduser(docker_cwd_source))
         if (
             any(candidate.startswith(p) for p in _HOST_CWD_PREFIXES)
@@ -2947,7 +2950,7 @@ if __name__ == "__main__":
     print(f"  TERMINAL_SINGULARITY_IMAGE: {os.getenv('TERMINAL_SINGULARITY_IMAGE', f'docker://{default_img}')}")
     print(f"  TERMINAL_MODAL_IMAGE: {os.getenv('TERMINAL_MODAL_IMAGE', default_img)}")
     print(f"  TERMINAL_DAYTONA_IMAGE: {os.getenv('TERMINAL_DAYTONA_IMAGE', default_img)}")
-    print(f"  TERMINAL_CWD: {os.getenv('TERMINAL_CWD', _safe_getcwd())}")
+    print(f"  TERMINAL_CWD: {os.getenv('TERMINAL_CWD', _safe_getcwd(str(Path.home())))}")
     from hermes_constants import display_hermes_home as _dhh
     print(f"  TERMINAL_SANDBOX_DIR: {os.getenv('TERMINAL_SANDBOX_DIR', f'{_dhh()}/sandboxes')}")
     print(f"  TERMINAL_TIMEOUT: {os.getenv('TERMINAL_TIMEOUT', '60')}")

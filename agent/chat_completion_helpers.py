@@ -414,6 +414,51 @@ def interruptible_api_call(agent, api_kwargs: dict):
     # a network bug and surfaced to the caller. (PR #6600 — cascading interrupt
     # hang.)
     _request_cancelled = {"value": False}
+    provider_activity_holder = {"ts": None, "desc": ""}
+    provider_activity_lock = threading.Lock()
+
+    def _touch_provider_activity(desc: str) -> None:
+        with provider_activity_lock:
+            provider_activity_holder["ts"] = time.time()
+            provider_activity_holder["desc"] = desc
+        try:
+            agent._touch_activity(desc)
+        except Exception:
+            pass
+
+    def _provider_idle_seconds(now: float) -> tuple[float, str]:
+        with provider_activity_lock:
+            ts = provider_activity_holder.get("ts")
+            desc = str(provider_activity_holder.get("desc") or "")
+        if isinstance(ts, (int, float)):
+            return max(0.0, now - float(ts)), desc
+        return now - _call_start, ""
+
+    claude_cli_api_kwargs = api_kwargs
+    if agent.api_mode == "claude_cli":
+        claude_cli_api_kwargs = dict(api_kwargs)
+        original_tool_progress_callback = claude_cli_api_kwargs.get("tool_progress_callback")
+
+        def _claude_cli_tool_progress_callback(
+            event_type: str,
+            tool_name: str = None,
+            preview: str = None,
+            args: dict = None,
+            **kwargs,
+        ):
+            name = str(tool_name or "tool")
+            event = str(event_type or "tool.progress")
+            _touch_provider_activity(f"claude cli {event}: {name}")
+            if callable(original_tool_progress_callback):
+                return original_tool_progress_callback(
+                    event_type, tool_name, preview, args, **kwargs
+                )
+            return None
+
+        # Always install the internal callback for Claude CLI. Even when visible
+        # gateway tool progress is disabled, Hermes still needs MCP progress as
+        # a liveness signal so long tool runs are not killed as stale.
+        claude_cli_api_kwargs["tool_progress_callback"] = _claude_cli_tool_progress_callback
 
     def _set_request_client(client):
         with request_client_lock:
@@ -464,7 +509,7 @@ def interruptible_api_call(agent, api_kwargs: dict):
             # detectors can force-close the worker's connection.
             result["response"] = _dispatch_nonstreaming_api_request(
                 agent,
-                api_kwargs,
+                claude_cli_api_kwargs,
                 make_client=lambda reason: _set_request_client(
                     agent._create_request_openai_client(
                         reason=reason, api_kwargs=api_kwargs
@@ -701,8 +746,15 @@ def interruptible_api_call(agent, api_kwargs: dict):
             break
 
         # Stale-call detector: kill the connection if no response
-        # arrives within the configured timeout.
-        if _elapsed > _stale_timeout:
+        # arrives within the configured timeout. Claude CLI can execute Hermes
+        # MCP tools inside the subprocess while this parent call is waiting for
+        # final stdout, so use MCP progress as the stale clock for that runtime.
+        _stale_elapsed = _elapsed
+        _last_provider_activity = ""
+        if agent.api_mode == "claude_cli":
+            _stale_elapsed, _last_provider_activity = _provider_idle_seconds(time.time())
+
+        if _stale_elapsed > _stale_timeout:
             _est_ctx = estimate_request_context_tokens(api_kwargs)
             _silent_hint: Optional[str] = None
             _hint_fn = getattr(agent, "_codex_silent_hang_hint", None)
@@ -712,20 +764,25 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 except Exception:
                     _silent_hint = None
             logger.warning(
-                "Non-streaming API call stale for %.0fs (threshold %.0fs). "
-                "model=%s context=~%s tokens. Killing connection.",
-                _elapsed, _stale_timeout,
-                api_kwargs.get("model", "unknown"), f"{_est_ctx:,}",
+                "Non-streaming API call stale for %.0fs (threshold %.0fs, "
+                "wall=%.0fs, last_provider_activity=%s). model=%s "
+                "context=~%s tokens. Killing connection.",
+                _stale_elapsed,
+                _stale_timeout,
+                _elapsed,
+                _last_provider_activity or "none",
+                api_kwargs.get("model", "unknown"),
+                f"{_est_ctx:,}",
             )
             if _silent_hint:
                 agent._buffer_status(
-                    f"⚠️ No response from provider for {int(_elapsed)}s "
+                    f"⚠️ No response from provider for {int(_stale_elapsed)}s "
                     f"(non-streaming, model: {api_kwargs.get('model', 'unknown')}). "
                     f"{_silent_hint}"
                 )
             else:
                 agent._buffer_status(
-                    f"⚠️ No response from provider for {int(_elapsed)}s "
+                    f"⚠️ No response from provider for {int(_stale_elapsed)}s "
                     f"(non-streaming, model: {api_kwargs.get('model', 'unknown')}). "
                     f"Aborting call."
                 )
@@ -741,20 +798,20 @@ def interruptible_api_call(agent, api_kwargs: dict):
             # canonical comment block above ``_stale_streak()``.
             _bump_stale_streak(agent)
             agent._touch_activity(
-                f"stale non-streaming call killed after {int(_elapsed)}s"
+                f"stale non-streaming call killed after {int(_stale_elapsed)}s idle"
             )
             # Wait briefly for the thread to notice the closed connection.
             t.join(timeout=2.0)
             if result["error"] is None and result["response"] is None:
                 if _silent_hint:
                     result["error"] = TimeoutError(
-                        f"Non-streaming API call timed out after {int(_elapsed)}s "
+                        f"Non-streaming API call timed out after {int(_stale_elapsed)}s "
                         f"with no response (threshold: {int(_stale_timeout)}s). "
                         f"{_silent_hint}"
                     )
                 else:
                     result["error"] = TimeoutError(
-                        f"Non-streaming API call timed out after {int(_elapsed)}s "
+                        f"Non-streaming API call timed out after {int(_stale_elapsed)}s "
                         f"with no response (threshold: {int(_stale_timeout)}s)"
                     )
             break

@@ -1,4 +1,5 @@
 import json
+import time
 
 import mcp_tools_serve
 
@@ -48,3 +49,30 @@ def test_mcp_progress_event_writes_jsonl(monkeypatch, tmp_path):
     assert payload["name"] == "terminal"
     assert payload["preview"] == "pwd"
     assert payload["args"] == {"command": "pwd"}
+
+
+def test_mcp_tool_activity_callback_writes_heartbeat_progress(monkeypatch, tmp_path):
+    progress_path = tmp_path / "progress.jsonl"
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH", str(progress_path))
+
+    clear = mcp_tools_serve._install_tool_activity_progress(
+        "terminal",
+        {"command": "sleep 120"},
+    )
+    try:
+        from tools.environments.base import touch_activity_if_due
+
+        state = {
+            "last_touch": 0.0,
+            "start": time.monotonic() - 12.0,
+            "interval": 0.0,
+        }
+        touch_activity_if_due(state, "terminal command running")
+    finally:
+        clear()
+
+    payload = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert payload["event"] == "tool.activity"
+    assert payload["name"] == "terminal"
+    assert payload["args"] == {"command": "sleep 120"}
+    assert "terminal command running" in payload["description"]

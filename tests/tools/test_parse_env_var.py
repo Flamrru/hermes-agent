@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -38,6 +40,20 @@ class TestParseEnvVar:
         }, clear=False):
             config = _tt_mod._get_env_config()
             assert config["docker_forward_env"] == ["GITHUB_TOKEN", "NPM_TOKEN"]
+
+    def test_get_env_config_survives_missing_process_cwd(self):
+        env = os.environ.copy()
+        env.pop("TERMINAL_CWD", None)
+        env["TERMINAL_ENV"] = "local"
+
+        with patch.dict("os.environ", env, clear=True), patch.object(
+            _tt_mod.os,
+            "getcwd",
+            side_effect=FileNotFoundError,
+        ):
+            config = _tt_mod._get_env_config()
+
+        assert config["cwd"] == str(Path.home())
 
     def test_create_environment_passes_docker_forward_env(self):
         fake_env = object()
