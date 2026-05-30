@@ -652,13 +652,16 @@ that was not treated as a post-rebase runtime failure.
 ## 2026-05-30 Rebase Record
 
 Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
-`c9e31a8e4` (`chore(release): map tuancookiez-hub for #34865 salvage`).
+`bfc4a2603` (`fix(tools): point email home-channel error at EMAIL_HOME_ADDRESS`).
+The first pass landed on `c9e31a8e4`; a final fetch found 9 newer upstream
+commits, then a second rebase onto `bfc4a2603` completed conflict-free.
 
 Safety anchors created before rebasing:
 
 ```text
 backup/claude-cli-provider-before-rebase-20260530-112731
 backup/claude-cli-provider-with-local-watchdog-20260530-112731
+backup/claude-cli-provider-before-rebase-20260530-latest-113955
 ```
 
 The working tree had a local watchdog patch before the rebase; it was preserved
@@ -704,15 +707,15 @@ Validation run:
 ```text
 py_compile touched runtime/gateway/tool files: passed
 focused Claude CLI/Aux/MCP/Provider/Background/Kanban tests: 802 passed, 1 skipped
-run-agent/compression/gateway-title/cwd tests: 370 passed
+run-agent/compression/gateway-title/cwd tests: 374 passed
 git diff --check: passed
 ```
 
-Branch state before private push:
+Branch state before final private push:
 
 ```text
-origin/main...HEAD: 0 behind, 20 ahead
-private/codex/claude-cli-provider...HEAD: old private history behind by 19, new rebased history ahead by 492
+origin/main...HEAD: 0 behind, 22 ahead
+private/codex/claude-cli-provider...HEAD: old private history behind by 21, new rebased history ahead by 31
 ```
 
 Because this was a rebase over the private patch stack, updating `private`
