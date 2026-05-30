@@ -648,3 +648,72 @@ git diff --check: passed
 Note: `hermes-claude-cli-health` still reported `needs-review` immediately
 after the rebase because it reads old live logs from before a gateway restart;
 that was not treated as a post-rebase runtime failure.
+
+## 2026-05-30 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`c9e31a8e4` (`chore(release): map tuancookiez-hub for #34865 salvage`).
+
+Safety anchors created before rebasing:
+
+```text
+backup/claude-cli-provider-before-rebase-20260530-112731
+backup/claude-cli-provider-with-local-watchdog-20260530-112731
+```
+
+The working tree had a local watchdog patch before the rebase; it was preserved
+as `Keep Claude CLI alive during MCP tools`. It bridges Claude CLI MCP tool
+progress into Hermes' stale-call liveness clock, so long Hermes MCP tool calls
+inside Claude CLI do not get killed just because the parent process has not
+produced final stdout yet. It also adds a safe cwd fallback for terminal config
+when the current directory was deleted.
+
+Conflicts resolved:
+
+- `hermes_cli/main.py`: kept upstream provider choice construction and preserved
+  `claude-cli` as a provider/runtime choice.
+- `tests/hermes_cli/test_model_validation.py`: kept upstream Copilot fallback
+  coverage and preserved Claude CLI static alias validation.
+- `agent/agent_runtime_helpers.py`: kept upstream atomic model-switch rollback
+  and inserted the Claude CLI switch path into that rollback-safe flow. The
+  later cwd commit was preserved by using `resolve_agent_runtime_cwd()`.
+- `tests/run_agent/test_background_review.py`: kept upstream summary-after-close
+  coverage and preserved task-scoped Claude CLI background-review session keys.
+- `tests/run_agent/test_background_review_toolset_restriction.py`: preserved the
+  Claude CLI enabled-tools narrowing test for background review.
+- `agent/chat_completion_helpers.py`: kept Hermes' `_buffer_status()` path and
+  preserved provider/MCP activity as the stale watchdog clock for Claude CLI.
+- `tools/terminal_tool.py`: preserved `_safe_getcwd()` without importing older
+  unrelated Vercel Sandbox changes from the pre-rebase local tree.
+
+Post-rebase invariants checked:
+
+- Claude CLI runtime still supports fresh/resume/session binding.
+- Follow-up turns still send message deltas instead of full-history replay.
+- Claude CLI main system prompt remains Hermes-primary.
+- Claude CLI tools remain routed through Hermes MCP, not Claude Code native
+  tools.
+- Long MCP tool runs keep the parent Claude CLI call alive through progress
+  callbacks.
+- Auxiliary/title paths remain isolated from the main session.
+- Background review keeps parent tool schema for cache parity while narrowing
+  executable Claude CLI MCP tools.
+
+Validation run:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+focused Claude CLI/Aux/MCP/Provider/Background/Kanban tests: 802 passed, 1 skipped
+run-agent/compression/gateway-title/cwd tests: 370 passed
+git diff --check: passed
+```
+
+Branch state before private push:
+
+```text
+origin/main...HEAD: 0 behind, 20 ahead
+private/codex/claude-cli-provider...HEAD: old private history behind by 19, new rebased history ahead by 492
+```
+
+Because this was a rebase over the private patch stack, updating `private`
+requires `git push --force-with-lease private codex/claude-cli-provider`.
