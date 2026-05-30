@@ -588,6 +588,9 @@ def test_runtime_logs_context_mismatch_as_resume_diagnostic(tmp_path, monkeypatc
 
     assert "mode=resume" in caplog.text
     assert "context_changed=True" in caplog.text
+    assert "context_part_changes=system" in caplog.text
+    assert "system_chars=" in caplog.text
+    assert "binding_context_parts=" in caplog.text
 
 
 def test_runtime_shorter_history_starts_fresh_session(tmp_path, monkeypatch):

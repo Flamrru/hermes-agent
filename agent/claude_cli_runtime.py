@@ -419,6 +419,25 @@ def _short_hash(value: Any) -> str:
     return text[:12] if text else ""
 
 
+_CONTEXT_HASH_PART_ORDER = ("model", "system", "tools", "command", "args", "cwd")
+
+
+def _format_context_hash_parts(parts: Any) -> str:
+    if not isinstance(parts, dict):
+        return ""
+    chunks = []
+    for name in _CONTEXT_HASH_PART_ORDER:
+        chunks.append(f"{name}:{_short_hash(parts.get(name))}")
+    return "|".join(chunks)
+
+
+def _context_hash_part_changes(current: dict[str, str], previous: Any) -> str:
+    if not isinstance(previous, dict):
+        return "unknown"
+    changed = [name for name in _CONTEXT_HASH_PART_ORDER if previous.get(name) != current.get(name)]
+    return ",".join(changed) if changed else "none"
+
+
 def _session_lock(key: str) -> threading.Lock:
     with _CLI_SESSION_LOCKS_GUARD:
         lock = _CLI_SESSION_LOCKS.get(key)
@@ -474,6 +493,9 @@ class ClaudeCliRuntime:
             name for name in (_tool_name(t) for t in (tools or [])) if name
         )
         context_hash = self._context_hash(model=model, messages=request_messages, tools=tools)
+        context_hash_parts = self._context_hash_parts(model=model, messages=request_messages, tools=tools)
+        context_stats = self._context_hash_stats(messages=request_messages, tools=tools)
+        tool_names_hash = _sha256_text(_json_dumps_stable(tool_names))
         binding = self._load_binding()
         sent_count = int(binding.get("sent_message_count") or 0) if binding else 0
         prefix_hash = (
@@ -491,6 +513,14 @@ class ClaudeCliRuntime:
         binding_session_id = str(binding.get("session_id") or "") if binding else ""
         context_changed = bool(binding and binding.get("context_hash") != context_hash)
         prefix_changed = bool(binding and binding.get("prefix_hash") != prefix_hash)
+        binding_context_parts = binding.get("context_hash_parts") if binding else None
+        context_part_changes = (
+            _context_hash_part_changes(context_hash_parts, binding_context_parts)
+            if binding
+            else ""
+        )
+        binding_tool_names_hash = str(binding.get("tool_names_hash") or "") if binding else ""
+        tool_names_changed = bool(binding_tool_names_hash and binding_tool_names_hash != tool_names_hash)
         can_resume = bool(
             binding
             and binding_session_id
@@ -530,7 +560,10 @@ class ClaudeCliRuntime:
             "binding_context_hash=%s prefix_hash=%s binding_prefix_hash=%s "
             "context_changed=%s prefix_changed=%s requested_session_id=%s "
             "session_jsonl_bytes=%s session_jsonl_mtime=%s cli_images=%d "
-            "cli_effort=%s",
+            "cli_effort=%s context_parts=%s binding_context_parts=%s "
+            "context_part_changes=%s system_messages=%d system_chars=%d "
+            "tool_defs=%d tool_schema_hash=%s tool_names_hash=%s binding_tool_names_hash=%s "
+            "tool_names_changed=%s cwd=%s command=%s args_hash=%s",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -555,6 +588,19 @@ class ClaudeCliRuntime:
             binding_jsonl_mtime,
             len(image_hydrator.paths),
             cli_effort if cli_effort is not None else "",
+            _format_context_hash_parts(context_hash_parts),
+            _format_context_hash_parts(binding_context_parts),
+            context_part_changes,
+            context_stats["system_messages"],
+            context_stats["system_chars"],
+            context_stats["tool_defs"],
+            _short_hash(context_hash_parts["tools"]),
+            _short_hash(tool_names_hash),
+            _short_hash(binding_tool_names_hash),
+            tool_names_changed,
+            self.cwd,
+            self.command,
+            _short_hash(context_hash_parts["args"]),
         )
         output, session_id = self._run_prompt(
             prompt_text,
@@ -576,8 +622,11 @@ class ClaudeCliRuntime:
                     "sent_message_count": len(request_messages),
                     "prefix_hash": self._messages_hash(request_messages),
                     "context_hash": context_hash,
+                    "context_hash_parts": context_hash_parts,
                     "model": model or "",
                     "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+                    "tool_names_hash": tool_names_hash,
+                    "tool_names_count": len(tool_names),
                     "updated_at": time.time(),
                 }
             )
@@ -648,8 +697,18 @@ class ClaudeCliRuntime:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
     ) -> str:
+        payload = self._context_hash_payload(model=model, messages=messages, tools=tools)
+        return _sha256_text(_json_dumps_stable(payload))
+
+    def _context_hash_payload(
+        self,
+        *,
+        model: str | None,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
         system = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
-        value = {
+        return {
             "model": _normalize_claude_cli_model(model),
             "system": system,
             "tools": _tool_schema_hash(tools),
@@ -657,7 +716,38 @@ class ClaudeCliRuntime:
             "args": self.args,
             "cwd": self.cwd,
         }
-        return _sha256_text(_json_dumps_stable(value))
+
+    def _context_hash_parts(
+        self,
+        *,
+        model: str | None,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> dict[str, str]:
+        payload = self._context_hash_payload(model=model, messages=messages, tools=tools)
+        return {
+            "model": _sha256_text(_json_dumps_stable(payload["model"])),
+            "system": _sha256_text(_json_dumps_stable(payload["system"])),
+            "tools": str(payload["tools"]),
+            "command": _sha256_text(_json_dumps_stable(payload["command"])),
+            "args": _sha256_text(_json_dumps_stable(payload["args"])),
+            "cwd": _sha256_text(_json_dumps_stable(payload["cwd"])),
+        }
+
+    def _context_hash_stats(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> dict[str, int]:
+        system_messages = [m for m in messages if isinstance(m, dict) and m.get("role") == "system"]
+        system_chars = sum(len(_content_to_text(m.get("content"))) for m in system_messages)
+        tool_defs = sum(1 for t in (tools or []) if isinstance(t, dict))
+        return {
+            "system_messages": len(system_messages),
+            "system_chars": system_chars,
+            "tool_defs": tool_defs,
+        }
 
     def _messages_hash(self, messages: list[dict[str, Any]]) -> str:
         return _sha256_text(_json_dumps_stable(messages))
