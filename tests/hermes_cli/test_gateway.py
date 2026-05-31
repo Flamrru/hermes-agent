@@ -10,6 +10,52 @@ import pytest
 import hermes_cli.gateway as gateway
 
 
+def test_resolve_smoke_destination_uses_telegram_forum_chat_type():
+    args = SimpleNamespace(
+        platform=None,
+        target="telegram:-1003728516880:82",
+        chat_id=None,
+        thread_id=None,
+        chat_type=None,
+    )
+
+    platform, chat_id, thread_id, chat_type = gateway._resolve_smoke_destination(args)
+
+    assert platform == "telegram"
+    assert chat_id == "-1003728516880"
+    assert thread_id == "82"
+    assert chat_type == "forum"
+
+
+def test_resolve_smoke_destination_keeps_telegram_dm_topics_as_dm():
+    args = SimpleNamespace(
+        platform=None,
+        target="telegram:927418123:82",
+        chat_id=None,
+        thread_id=None,
+        chat_type=None,
+    )
+
+    platform, chat_id, thread_id, chat_type = gateway._resolve_smoke_destination(args)
+
+    assert platform == "telegram"
+    assert chat_id == "927418123"
+    assert thread_id == "82"
+    assert chat_type == "dm"
+
+
+def test_resolve_smoke_destination_allows_chat_type_override():
+    args = SimpleNamespace(
+        platform=None,
+        target="telegram:-1003728516880:82",
+        chat_id=None,
+        thread_id=None,
+        chat_type="thread",
+    )
+
+    assert gateway._resolve_smoke_destination(args)[3] == "thread"
+
+
 def _install_fake_gateway_run(monkeypatch, start_gateway):
     module = ModuleType("gateway.run")
     module.start_gateway = start_gateway

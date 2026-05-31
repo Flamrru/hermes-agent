@@ -1,5 +1,8 @@
 import json
 import logging
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -36,7 +39,7 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
         )
 
     runtime = ClaudeCliRuntime(command="/usr/local/bin/claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         response = runtime.complete(
             model="anthropic/claude-sonnet-4.6",
             messages=[{"role": "system", "content": "stable system"}, {"role": "user", "content": "Say hello"}],
@@ -82,7 +85,7 @@ def test_runtime_omits_mcp_for_toolless_calls(tmp_path, monkeypatch):
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="title-generation")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="claude-haiku-4-5-20251001",
             messages=[{"role": "user", "content": "Generate title"}],
@@ -116,7 +119,7 @@ def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):
         cwd=str(tmp_path),
         session_key="chat-1",
     )
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "Use a tool if needed"}],
@@ -128,6 +131,85 @@ def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):
     assert cmd[cmd.index("--tools") + 1] == ""
     assert "--disable-slash-commands" in cmd
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__hermes__*"
+
+
+def test_runtime_streams_claude_cli_stdout_without_duplicate_final_parse(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    stdout = "\n".join(
+        [
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Ich prüfe"}]}}',
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Ich prüfe die Datei"}]}}',
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Ich prüfe die Datei"},'
+            '{"type":"tool_use","id":"tool-1","name":"mcp__hermes__read_file","input":{}}]}}',
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Ich prüfe die Datei. Fertig."}]}}',
+            '{"type":"result","result":"Ich prüfe die Datei. Fertig.","session_id":"sess-123"}',
+            "",
+        ]
+    )
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        for raw_line in stdout.splitlines(True):
+            callback = kwargs.get("stdout_line_callback")
+            if callback:
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Bitte prüfe kurz eine Datei"}],
+            tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            stream_callback=streamed.append,
+        )
+
+    assert streamed == ["Ich prüfe", " die Datei", None, ". Fertig."]
+    assert response.choices[0].message.content == "Ich prüfe die Datei. Fertig."
+
+
+def test_run_subprocess_streams_stdout_before_process_exit(tmp_path):
+    script = tmp_path / "emit_stream.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'first'}]}}), flush=True)\n"
+        "time.sleep(1.5)\n"
+        "print(json.dumps({'type': 'result', 'result': 'first done', 'session_id': 'sess-123'}), flush=True)\n",
+        encoding="utf-8",
+    )
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_line_seen = threading.Event()
+    lines = []
+    result_holder = []
+
+    def on_line(raw_line):
+        lines.append(raw_line)
+        if "first" in raw_line:
+            first_line_seen.set()
+
+    def run_subprocess():
+        result_holder.append(
+            runtime._run_subprocess(
+                [sys.executable, str(script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+                stdout_line_callback=on_line,
+            )
+        )
+
+    thread = threading.Thread(target=run_subprocess)
+    thread.start()
+    assert first_line_seen.wait(1.0)
+    assert thread.is_alive()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert result_holder[0].returncode == 0
+    assert "first done" in result_holder[0].stdout
+    assert len(lines) == 2
 
 
 def test_runtime_translates_reasoning_effort_to_claude_cli_flag(tmp_path, monkeypatch):
@@ -144,7 +226,7 @@ def test_runtime_translates_reasoning_effort_to_claude_cli_flag(tmp_path, monkey
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "solve it"}],
@@ -170,7 +252,7 @@ def test_runtime_maps_xhigh_reasoning_effort_to_claude_cli_max(tmp_path, monkeyp
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "solve it"}],
@@ -200,7 +282,7 @@ def test_runtime_disabled_reasoning_removes_claude_cli_effort_arg(tmp_path, monk
         cwd=str(tmp_path),
         session_key="chat-1",
     )
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "solve it"}],
@@ -272,8 +354,10 @@ def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, m
         session_id="hermes-session",
         task_id="task-123",
         enabled_tools=["write_file", "read_file", "read_file"],
+        enabled_toolsets=["file"],
+        disabled_toolsets=["terminal"],
     )
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "Use a tool if needed."}],
@@ -291,7 +375,42 @@ def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, m
     assert hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_SESSION_ID"] == "hermes-session"
     assert hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_TASK_ID"] == "task-123"
     assert hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_USER_TASK"] == "audit task"
+    assert json.loads(hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLSETS"]) == [
+        "file",
+    ]
+    assert json.loads(hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_DISABLED_TOOLSETS"]) == [
+        "terminal",
+    ]
     assert captured["cmd"][captured["cmd"].index("--allowedTools") + 1] == "mcp__hermes__*"
+
+
+def test_runtime_mcp_config_includes_parent_tool_proxy_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        del kwargs
+        mcp_path = Path(cmd[cmd.index("--mcp-config") + 1])
+        captured["mcp"] = json.loads(mcp_path.read_text(encoding="utf-8"))
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use a tool if needed."}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+            parent_tool_proxy_url="http://127.0.0.1:12345",
+            parent_tool_proxy_token="secret-token",
+        )
+
+    env = captured["mcp"]["mcpServers"]["hermes"]["env"]
+    assert env["HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_URL"] == "http://127.0.0.1:12345"
+    assert env["HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TOKEN"] == "secret-token"
 
 
 def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
@@ -312,6 +431,17 @@ def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
                 },
                 ensure_ascii=False,
             )
+            + "\n"
+            + json.dumps(
+                {
+                    "event": "tool.activity",
+                    "name": "terminal",
+                    "args": {"command": "pwd"},
+                    "preview": "pwd",
+                    "description": "terminal command running (12s elapsed)",
+                },
+                ensure_ascii=False,
+            )
             + "\n",
             encoding="utf-8",
         )
@@ -325,7 +455,7 @@ def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
         events.append((event_type, tool_name, preview, args, kwargs))
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "Use terminal"}],
@@ -333,7 +463,92 @@ def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
             tool_progress_callback=progress_callback,
         )
 
-    assert events == [("tool.started", "terminal", "pwd", {"command": "pwd"}, {})]
+    assert events == [
+        ("tool.started", "terminal", "pwd", {"command": "pwd"}, {}),
+        (
+            "tool.activity",
+            "terminal",
+            "pwd",
+            {"command": "pwd"},
+            {"description": "terminal command running (12s elapsed)"},
+        ),
+    ]
+
+
+def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(cmd, **kwargs):
+        del cmd, kwargs
+        lines = [
+            {"type": "system", "session_id": "sess-tools"},
+            {
+                "type": "assistant",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_1",
+                            "name": "mcp__hermes__terminal",
+                            "input": {"command": "echo CLI_SHADOW_NEEDLE"},
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_1",
+                            "content": "CLI_SHADOW_NEEDLE OK",
+                        }
+                    ]
+                },
+            },
+            {"type": "result", "result": "done", "session_id": "sess-tools"},
+        ]
+        return SimpleNamespace(
+            returncode=0,
+            stdout="\n".join(json.dumps(line) for line in lines) + "\n",
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use terminal"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+        )
+
+    events = response.choices[0].message._claude_cli_internal_tool_events
+    assert events == [
+        {
+            "kind": "tool_call",
+            "tool_call_id": "toolu_1",
+            "tool_name": "terminal",
+            "raw_tool_name": "mcp__hermes__terminal",
+            "arguments": {"command": "echo CLI_SHADOW_NEEDLE"},
+            "session_id": "sess-tools",
+        },
+        {
+            "kind": "tool_result",
+            "tool_call_id": "toolu_1",
+            "tool_name": "terminal",
+            "content": "CLI_SHADOW_NEEDLE OK",
+            "is_error": False,
+            "session_id": "sess-tools",
+        },
+    ]
+
+    from agent.transports.chat_completions import ChatCompletionsTransport
+
+    normalized = ChatCompletionsTransport().normalize_response(response)
+    assert normalized.claude_cli_internal_tool_events == events
 
 
 def test_runtime_mcp_config_stabilizes_tool_names_from_request_tools(tmp_path, monkeypatch):
@@ -350,7 +565,7 @@ def test_runtime_mcp_config_stabilizes_tool_names_from_request_tools(tmp_path, m
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "Use a tool if needed."}],
@@ -395,7 +610,7 @@ def test_runtime_logs_resume_audit_fields(tmp_path, monkeypatch, caplog):
     )
 
     with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
-        with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
             runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
 
     assert "fresh_reason=no_binding" in caplog.text
@@ -429,7 +644,7 @@ def test_runtime_resumes_with_delta_prompt(tmp_path, monkeypatch):
         {"role": "user", "content": "second"},
     ]
 
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=first_messages, tools=[])
         runtime.complete(model="sonnet", messages=second_messages, tools=[])
 
@@ -465,14 +680,14 @@ def test_runtime_contract_change_starts_fresh_session(tmp_path, monkeypatch):
         {"role": "user", "content": "second"},
     ]
 
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=first_messages, tools=[])
 
     bindings = runtime._load_all_bindings()
     bindings[runtime.session_key].pop("runtime_contract_version", None)
     runtime._session_file.write_text(json.dumps(bindings), encoding="utf-8")
 
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=second_messages, tools=[])
 
     assert "--resume" not in calls[1]["cmd"]
@@ -512,7 +727,7 @@ def test_runtime_old_native_tool_contract_starts_fresh_session(tmp_path, monkeyp
         }
     )
 
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=messages, tools=[])
 
     assert "--resume" not in calls[0]["cmd"]
@@ -535,7 +750,7 @@ def test_runtime_context_change_still_resumes_session(tmp_path, monkeypatch):
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=[{"role": "system", "content": "a"}, {"role": "user", "content": "first"}], tools=[])
         runtime.complete(
             model="sonnet",
@@ -566,7 +781,7 @@ def test_runtime_logs_context_mismatch_as_resume_diagnostic(tmp_path, monkeypatc
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
     with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
-        with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
             runtime.complete(
                 model="sonnet",
                 messages=[
@@ -606,7 +821,7 @@ def test_runtime_shorter_history_starts_fresh_session(tmp_path, monkeypatch):
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[
@@ -646,7 +861,7 @@ def test_runtime_same_message_count_starts_fresh_instead_of_resume_continue(tmp_
         {"role": "user", "content": "User: hello\n\nAssistant: OK"},
     ]
 
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(model="sonnet", messages=messages, tools=[])
         runtime.complete(model="sonnet", messages=messages, tools=[])
 
@@ -671,7 +886,7 @@ def test_runtime_hydrates_file_image_blocks_for_cli_prompt(tmp_path, monkeypatch
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="vision-doc")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[
@@ -704,7 +919,7 @@ def test_runtime_materializes_data_image_blocks_without_prompt_base64(tmp_path, 
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="vision-doc")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="sonnet",
             messages=[
@@ -742,7 +957,7 @@ def test_runtime_model_switch_passes_requested_model_on_resume(tmp_path, monkeyp
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         runtime.complete(
             model="anthropic/claude-sonnet-4.6",
             messages=[{"role": "user", "content": "first"}],
@@ -792,7 +1007,7 @@ def test_runtime_raises_with_cli_stderr(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=1, stdout="", stderr="Not logged in")
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         with pytest.raises(RuntimeError, match="Not logged in"):
             runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
 
@@ -809,7 +1024,7 @@ def test_runtime_accepts_nonzero_exit_with_valid_result(tmp_path, monkeypatch, c
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
     with caplog.at_level(logging.WARNING, logger="agent.claude_cli_runtime"):
-        with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
             response = runtime.complete(
                 model="sonnet",
                 messages=[{"role": "user", "content": "hello"}],
@@ -831,7 +1046,7 @@ def test_runtime_rejects_nonzero_exit_with_error_result(tmp_path, monkeypatch):
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         with pytest.raises(RuntimeError, match="Not logged in"):
             runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
 
@@ -847,7 +1062,7 @@ def test_legacy_openai_facade_uses_runtime(tmp_path, monkeypatch):
         )
 
     client = ClaudeCLIClient(command="claude", args=[], cwd=str(tmp_path))
-    with patch("agent.claude_cli_runtime.subprocess.run", side_effect=fake_run):
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
         response = client.chat.completions.create(
             model="sonnet",
             messages=[{"role": "user", "content": "hello"}],
@@ -856,7 +1071,7 @@ def test_legacy_openai_facade_uses_runtime(tmp_path, monkeypatch):
     assert response.choices[0].message.content == "facade ok"
 
 
-def test_mcp_tool_definitions_exclude_hermes_agent_loop_tools(monkeypatch):
+def test_mcp_tool_definitions_expose_bridgeable_native_recall_tools(monkeypatch):
     import mcp_tools_serve
     import model_tools
 
@@ -869,13 +1084,14 @@ def test_mcp_tool_definitions_exclude_hermes_agent_loop_tools(monkeypatch):
             {"type": "function", "function": {"name": "todo", "parameters": {"type": "object"}}},
             {"type": "function", "function": {"name": "memory", "parameters": {"type": "object"}}},
             {"type": "function", "function": {"name": "session_search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "clarify", "parameters": {"type": "object"}}},
             {"type": "function", "function": {"name": "delegate_task", "parameters": {"type": "object"}}},
         ],
     )
 
     names = {tool["name"] for tool in mcp_tools_serve._mcp_tool_definitions()}
 
-    assert names == {"read_file", "memory"}
+    assert names == {"read_file", "memory", "session_search"}
 
 
 def test_mcp_tool_definitions_honor_enabled_tool_filter(monkeypatch):

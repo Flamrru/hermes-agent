@@ -776,6 +776,8 @@ def init_agent(
             cwd=resolve_agent_runtime_cwd(),
             session_key=agent._gateway_session_key,
             session_id=session_id,
+            enabled_toolsets=agent.enabled_toolsets,
+            disabled_toolsets=agent.disabled_toolsets,
         )
         if not agent.quiet_mode:
             print(f"🤖 AI Agent initialized with model: {agent.model} (Anthropic via Claude CLI)")

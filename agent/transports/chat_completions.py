@@ -721,6 +721,9 @@ class ChatCompletionsTransport(ProviderTransport):
         rd = getattr(msg, "reasoning_details", None)
         if rd:
             provider_data["reasoning_details"] = rd
+        internal_tool_events = getattr(msg, "_claude_cli_internal_tool_events", None)
+        if internal_tool_events:
+            provider_data["claude_cli_internal_tool_events"] = internal_tool_events
 
         # OpenAI structured-refusal field. When a model declines, the SDK
         # populates ``message.refusal`` with the explanation and leaves

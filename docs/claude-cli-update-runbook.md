@@ -48,9 +48,11 @@ agent/auxiliary_client.py
 agent/title_generator.py
 run_agent.py
 gateway/run.py
+gateway/smoke_control.py
 mcp_tools_serve.py
 .gitignore
 tests/agent/test_claude_cli_runtime.py
+tests/gateway/test_smoke_control.py
 tests/agent/test_auxiliary_client.py
 tests/agent/test_title_generator.py
 tests/gateway/test_title_failure_callback.py
@@ -141,6 +143,13 @@ Hermes behavior:
 - Claude CLI MCP tool calls must bridge `tool.started`/`tool.completed` back
   into Hermes' existing `tool_progress_callback`, so Telegram/API-style tool
   progress stays visible without patching individual tools.
+- Claude CLI `stream-json` stdout must be read live, not only after process
+  exit. Visible assistant text deltas should flow into Hermes'
+  `stream_delta_callback`, while tool-use boundaries should close the current
+  streamed segment so Telegram progress/tool bubbles stay in order.
+- Do not stream or expose raw reasoning/thinking. The live stream is for visible
+  assistant intent/status text only; Hermes' existing think/context scrubbers
+  must still filter hidden reasoning and memory-context payloads.
 - Do not replace Hermes context compression with a separate custom compressor unless strictly necessary.
 - The Claude CLI path should act like a provider/runtime bridge, not a forked agent loop.
 
@@ -164,6 +173,7 @@ venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
   tests/agent/test_auxiliary_client.py \
   tests/agent/test_title_generator.py \
+  tests/gateway/test_smoke_control.py \
   tests/gateway/test_title_failure_callback.py \
   tests/test_mcp_tools_serve.py \
   tests/gateway/test_reasoning_command.py \
@@ -206,6 +216,77 @@ probe arbitrary live-system PIDs through `os.kill(pid, 0)`, because
 ## Live Smoke Test
 
 After restarting Hermes, test through Telegram.
+
+### 0. Local Synthetic Bot Turn
+
+If the goal is to test Hermes bot behavior without manually sending a Telegram
+message, use the gateway's local smoke-control channel. This injects a
+synthetic Telegram `MessageEvent` into the already-running gateway process, so
+the real gateway/session/Claude-CLI/tool pipeline runs. It intentionally does
+not test Telegram polling/getUpdates.
+
+```bash
+hermes gateway smoke --internal --target telegram:FLA "
+CLI_LOCAL_SMOKE_01
+
+Arbeite ausschließlich in /tmp/hermes-cli-local-smoke.
+Nutze terminal, write_file, read_file und search_files.
+Erstelle marker.txt mit CLI_LOCAL_SMOKE_01.
+Lies sie wieder, suche nach CLI_LOCAL_SMOKE_01 und antworte:
+
+CLI_LOCAL_SMOKE_01 OK
+"
+```
+
+Use `--deliver-response` only when the final response should also be posted
+through the live platform adapter. Without it, the response is printed to the
+CLI while tool/progress behavior still runs through the gateway process.
+Use `--internal` for diagnostics when Codex does not have a real platform
+sender identity to pass; this bypasses user authorization only, not the
+gateway/session/agent/tool pipeline.
+
+For a true Telegram delivery smoke that Codex can trigger without manually
+typing into Telegram, use a real chat/thread target and `--deliver-response`.
+This exercises Gateway routing, Claude CLI, Hermes MCP tools, and Telegram send:
+
+```bash
+hermes gateway smoke \
+  --target telegram:-1003728516880:82 \
+  --user-id 927418123 \
+  --deliver-response "
+HERMES_TELEGRAM_DELIVERY_AUDIT_03
+
+Kurzer Gateway-Smoke-Test. Bitte arbeite in /tmp/hermes-telegram-delivery-audit-03.
+Nutze terminal, write_file und read_file.
+Schreibe marker.txt mit HERMES_TELEGRAM_DELIVERY_AUDIT_03 und lies sie wieder.
+Antworte exakt:
+
+HERMES_TELEGRAM_DELIVERY_AUDIT_03 OK
+"
+```
+
+Telegram smoke target resolution should mirror real Telegram inbound events:
+negative chat IDs with a thread default to `chat_type=forum`; positive chat IDs
+remain `chat_type=dm`, even with a DM-topic thread. If a smoke finishes in
+`0.0s` with `response: null`, it was likely dropped before the agent (usually
+authorization/chat-type), so it is not a valid Claude-CLI smoke.
+
+For streaming visibility after the 2026-05-31 CLI stdout fix, make sure the
+top-level gateway streaming config is enabled. `display.streaming` alone is a
+CLI display setting and does not enable Gateway token streaming.
+
+```yaml
+streaming:
+  enabled: true
+  transport: auto
+```
+
+Healthy live behavior on Telegram:
+
+- visible assistant text can appear before or between tool calls;
+- tool calls still show as Hermes MCP progress, not Claude Code native tools;
+- reasoning/thinking is not shown;
+- the final response is not duplicated after a streamed preview.
 
 ### 1. Normal Tool Loop
 

@@ -13,6 +13,8 @@ import logging
 import os
 import base64
 import binascii
+import re
+import signal
 import shlex
 import subprocess
 import sys
@@ -51,6 +53,8 @@ _CLI_SESSION_LOCKS_GUARD = threading.Lock()
 _IMAGE_DIR_NAME = ".hermes-claude-cli-images"
 _DATA_IMAGE_PREFIX = "data:image/"
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_INTERNAL_TOOL_TEXT_LIMIT = 12000
+_INTERNAL_TOOL_ARGUMENTS_LIMIT = 4000
 _CLAUDE_CLI_EFFORT_MAP = {
     "minimal": "low",
     "low": "low",
@@ -69,6 +73,51 @@ def _json_dumps_stable(value: Any) -> str:
 
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+
+def _redact_runtime_text(value: str) -> str:
+    try:
+        from agent.redact import redact_sensitive_text
+        return redact_sensitive_text(value)
+    except Exception:
+        return value
+
+
+def _truncate_runtime_text(value: Any, limit: int) -> str:
+    text = str(value if value is not None else "")
+    text = re.sub(r"data:image/[^;\s]+;base64,[A-Za-z0-9+/=\s]+", "[image omitted]", text)
+    text = _redact_runtime_text(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[truncated {len(text) - limit} chars]"
+
+
+def _json_safe_runtime_value(value: Any, *, text_limit: int = _INTERNAL_TOOL_ARGUMENTS_LIMIT) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return _truncate_runtime_text(value, text_limit)
+    if isinstance(value, bytes):
+        return _truncate_runtime_text(value.decode("utf-8", "replace"), text_limit)
+    if isinstance(value, list):
+        return [_json_safe_runtime_value(item, text_limit=text_limit) for item in value[:50]]
+    if isinstance(value, dict):
+        safe: dict[str, Any] = {}
+        for idx, (key, item) in enumerate(value.items()):
+            if idx >= 100:
+                safe["..."] = f"{len(value) - idx} more keys"
+                break
+            safe[str(key)] = _json_safe_runtime_value(item, text_limit=text_limit)
+        return safe
+    return _truncate_runtime_text(value, text_limit)
+
+
+def _compact_runtime_json(value: Any, *, limit: int) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        text = str(value)
+    return _truncate_runtime_text(text, limit)
 
 
 def _normalize_claude_cli_model(model: str | None) -> str:
@@ -460,6 +509,8 @@ class ClaudeCliRuntime:
         session_id: str | None = None,
         task_id: str | None = None,
         enabled_tools: list[str] | None = None,
+        enabled_toolsets: list[str] | None = None,
+        disabled_toolsets: list[str] | None = None,
     ):
         self.command = command or resolve_claude_cli_command()
         self.args = list(args if args is not None else resolve_claude_cli_args())
@@ -469,7 +520,11 @@ class ClaudeCliRuntime:
         self.hermes_session_id = session_id or ""
         self.task_id = task_id or self.session_key
         self.enabled_tools = _stable_tool_names(enabled_tools or [])
+        self.enabled_toolsets = list(enabled_toolsets) if enabled_toolsets is not None else None
+        self.disabled_toolsets = list(disabled_toolsets) if disabled_toolsets is not None else None
         self._session_file = get_hermes_home() / _SESSION_FILE_NAME
+        self._active_proc_lock = threading.Lock()
+        self._active_proc: subprocess.Popen[str] | None = None
 
     def complete(
         self,
@@ -485,6 +540,8 @@ class ClaudeCliRuntime:
         stream_callback: Any = None,
         tool_progress_callback: Any = None,
         user_task: str | None = None,
+        parent_tool_proxy_url: str | None = None,
+        parent_tool_proxy_token: str | None = None,
         **_: Any,
     ) -> Any:
         del tool_choice, max_tokens, request_overrides
@@ -614,6 +671,8 @@ class ClaudeCliRuntime:
             user_task=user_task,
             stream_callback=stream_callback,
             tool_progress_callback=tool_progress_callback,
+            parent_tool_proxy_url=parent_tool_proxy_url,
+            parent_tool_proxy_token=parent_tool_proxy_token,
         )
         if session_id:
             self._save_binding(
@@ -797,6 +856,8 @@ class ClaudeCliRuntime:
         user_task: str | None,
         stream_callback: Any,
         tool_progress_callback: Any = None,
+        parent_tool_proxy_url: str | None = None,
+        parent_tool_proxy_token: str | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         with tempfile.TemporaryDirectory(prefix="hermes-claude-cli-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -808,6 +869,8 @@ class ClaudeCliRuntime:
                     tool_names,
                     user_task=user_task,
                     progress_path=progress_path,
+                    parent_tool_proxy_url=parent_tool_proxy_url,
+                    parent_tool_proxy_token=parent_tool_proxy_token,
                 )
                 if use_mcp
                 else None
@@ -824,6 +887,11 @@ class ClaudeCliRuntime:
             stop_progress = threading.Event()
             progress_thread = None
             seen_progress_events: set[str] = set()
+            live_stdout_seen = [False]
+            stdout_line_callback = self._make_stdout_stream_callback(
+                stream_callback,
+                live_stdout_seen=live_stdout_seen,
+            )
             try:
                 lock_key = resume_session_id or fresh_session_id or self.session_key
                 with _session_lock(lock_key):
@@ -835,7 +903,7 @@ class ClaudeCliRuntime:
                             daemon=True,
                         )
                         progress_thread.start()
-                    proc = subprocess.run(
+                    proc = self._run_subprocess(
                         command,
                         input=prompt_text,
                         stdout=subprocess.PIPE,
@@ -845,6 +913,7 @@ class ClaudeCliRuntime:
                         env=build_claude_cli_subprocess_env(),
                         timeout=timeout_seconds,
                         check=False,
+                        stdout_line_callback=stdout_line_callback,
                     )
             except FileNotFoundError as exc:
                 raise RuntimeError(
@@ -858,7 +927,10 @@ class ClaudeCliRuntime:
                 if progress_path is not None and tool_progress_callback:
                     self._drain_tool_progress(progress_path, tool_progress_callback, seen=seen_progress_events)
 
-        output = self._parse_cli_output(proc.stdout or "", stream_callback=stream_callback)
+        output = self._parse_cli_output(
+            proc.stdout or "",
+            stream_callback=None if live_stdout_seen[0] else stream_callback,
+        )
         if proc.returncode != 0:
             if output.get("result") and not output.get("is_error") and not (proc.stderr or "").strip():
                 logger.warning(
@@ -873,6 +945,380 @@ class ClaudeCliRuntime:
             raise RuntimeError(f"Claude CLI request failed: {output.get('result') or 'unknown error'}")
         return output, output.get("session_id") or resume_session_id or fresh_session_id
 
+    def abort_active(self, reason: str = "abort") -> bool:
+        """Signal the currently running Claude CLI process, if any.
+
+        This is for explicit interrupts/shutdowns. The stale watchdog should
+        prefer ``is_active()`` and keep waiting while Claude CLI is still alive.
+        ``start_new_session=True`` in ``_run_subprocess`` gives each request its
+        own process group, so the MCP server child is stopped with Claude.
+        """
+        with self._active_proc_lock:
+            proc = self._active_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        logger.warning("Aborting active Claude CLI process pid=%s reason=%s", proc.pid, reason)
+        self._terminate_process_group(proc, signal.SIGTERM)
+
+        def _kill_later() -> None:
+            time.sleep(2.0)
+            if proc.poll() is None:
+                logger.warning(
+                    "Force-killing active Claude CLI process pid=%s reason=%s",
+                    proc.pid,
+                    reason,
+                )
+                self._terminate_process_group(proc, signal.SIGKILL)
+
+        threading.Thread(
+            target=_kill_later,
+            name="hermes-claude-cli-abort-kill",
+            daemon=True,
+        ).start()
+        return True
+
+    def is_active(self) -> bool:
+        with self._active_proc_lock:
+            proc = self._active_proc
+        return proc is not None and proc.poll() is None
+
+    def _make_stdout_stream_callback(
+        self,
+        stream_callback: Any,
+        *,
+        live_stdout_seen: list[bool],
+    ) -> Any:
+        if not callable(stream_callback):
+            return None
+
+        state: dict[str, Any] = {
+            "last_message_text": "",
+            "tool_use_ids": set(),
+        }
+
+        def _on_stdout_line(raw_line: str) -> None:
+            live_stdout_seen[0] = True
+            self._emit_live_stdout_event(raw_line, stream_callback, state)
+
+        return _on_stdout_line
+
+    def _emit_live_stdout_event(
+        self,
+        raw_line: str,
+        stream_callback: Any,
+        state: dict[str, Any],
+    ) -> None:
+        line = str(raw_line or "").strip()
+        if not line:
+            return
+        try:
+            event = json.loads(line)
+        except Exception:
+            return
+        if not isinstance(event, dict):
+            return
+
+        text_delta = self._extract_live_text_delta(event, state)
+        if text_delta:
+            try:
+                stream_callback(text_delta)
+            except Exception:
+                logger.debug("Claude CLI live text stream callback failed", exc_info=True)
+
+        tool_ids = self._extract_tool_use_ids(event)
+        if not tool_ids:
+            return
+        seen = state.setdefault("tool_use_ids", set())
+        new_tool_ids = [tool_id for tool_id in tool_ids if tool_id not in seen]
+        if not new_tool_ids:
+            return
+        seen.update(new_tool_ids)
+        try:
+            stream_callback(None)
+        except Exception:
+            logger.debug("Claude CLI live tool-boundary callback failed", exc_info=True)
+
+    def _extract_live_text_delta(self, event: dict[str, Any], state: dict[str, Any]) -> str:
+        if str(event.get("type") or "") == "result":
+            return ""
+
+        delta = event.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+            current = self._extract_message_text(event)
+            if current is not None:
+                state["last_message_text"] = current
+            return delta["text"]
+
+        current = self._extract_message_text(event)
+        if current is not None:
+            previous = str(state.get("last_message_text") or "")
+            state["last_message_text"] = current
+            if not current or current == previous:
+                return ""
+            if previous and current.startswith(previous):
+                return current[len(previous):]
+            return current
+
+        content_block = event.get("content_block")
+        if isinstance(content_block, dict) and isinstance(content_block.get("text"), str):
+            return content_block["text"]
+        return ""
+
+    def _extract_message_text(self, event: dict[str, Any]) -> str | None:
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return None
+        content = message.get("content")
+        if not isinstance(content, list):
+            return None
+        return "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+        )
+
+    def _extract_tool_use_ids(self, event: dict[str, Any]) -> list[str]:
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return []
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        result: list[str] = []
+        for idx, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") != "tool_use":
+                continue
+            raw_id = str(part.get("id") or part.get("tool_use_id") or "").strip()
+            if raw_id:
+                result.append(raw_id)
+            else:
+                result.append(_sha256_text(_compact_runtime_json(part, limit=2048))[:24] or str(idx))
+        return result
+
+    def _terminate_process_group(self, proc: subprocess.Popen[str], sig: signal.Signals) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except Exception:
+            pass
+        try:
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
+        except Exception:
+            pass
+
+    def _run_subprocess(self, command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        input_text = kwargs.pop("input", None)
+        check = bool(kwargs.pop("check", False))
+        timeout = kwargs.pop("timeout", None)
+        stdout_target = kwargs.pop("stdout", subprocess.PIPE)
+        stderr_target = kwargs.pop("stderr", subprocess.PIPE)
+        text_mode = bool(kwargs.pop("text", True))
+        stdout_line_callback = kwargs.pop("stdout_line_callback", None)
+        if (
+            callable(stdout_line_callback)
+            and stdout_target == subprocess.PIPE
+            and text_mode
+        ):
+            return self._run_subprocess_streaming_stdout(
+                command,
+                input_text=input_text,
+                check=check,
+                timeout=timeout,
+                stderr_target=stderr_target,
+                stdout_line_callback=stdout_line_callback,
+                **kwargs,
+            )
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=stdout_target,
+            stderr=stderr_target,
+            text=text_mode,
+            start_new_session=True,
+            **kwargs,
+        )
+        with self._active_proc_lock:
+            self._active_proc = proc
+        try:
+            try:
+                stdout_data, stderr_data = proc.communicate(input=input_text, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                self._terminate_process_group(proc, signal.SIGTERM)
+                try:
+                    stdout_data, stderr_data = proc.communicate(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._terminate_process_group(proc, signal.SIGKILL)
+                    stdout_data, stderr_data = proc.communicate()
+                raise subprocess.TimeoutExpired(
+                    command,
+                    timeout,
+                    output=stdout_data,
+                    stderr=stderr_data,
+                ) from exc
+            completed = subprocess.CompletedProcess(
+                command,
+                proc.returncode,
+                stdout_data,
+                stderr_data,
+            )
+            if check and completed.returncode:
+                raise subprocess.CalledProcessError(
+                    completed.returncode,
+                    command,
+                    output=stdout_data,
+                    stderr=stderr_data,
+                )
+            return completed
+        finally:
+            with self._active_proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
+    def _run_subprocess_streaming_stdout(
+        self,
+        command: list[str],
+        *,
+        input_text: str | None,
+        check: bool,
+        timeout: float | None,
+        stderr_target: Any,
+        stdout_line_callback: Any,
+        **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            text=True,
+            start_new_session=True,
+            **kwargs,
+        )
+        with self._active_proc_lock:
+            self._active_proc = proc
+
+        stdout_parts: list[str] = []
+        stderr_parts: list[str] = []
+
+        def _read_stdout() -> None:
+            stream = proc.stdout
+            if stream is None:
+                return
+            try:
+                for raw_line in stream:
+                    stdout_parts.append(raw_line)
+                    try:
+                        stdout_line_callback(raw_line)
+                    except Exception:
+                        logger.debug("Claude CLI stdout stream callback failed", exc_info=True)
+            except Exception:
+                logger.debug("Claude CLI stdout reader failed", exc_info=True)
+
+        def _read_stderr() -> None:
+            stream = proc.stderr
+            if stream is None or stderr_target != subprocess.PIPE:
+                return
+            try:
+                stderr_parts.append(stream.read() or "")
+            except Exception:
+                logger.debug("Claude CLI stderr reader failed", exc_info=True)
+
+        def _write_stdin() -> None:
+            stream = proc.stdin
+            if stream is None:
+                return
+            try:
+                if input_text is not None:
+                    stream.write(input_text)
+                    stream.flush()
+            except Exception:
+                logger.debug("Claude CLI stdin writer failed", exc_info=True)
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        stdout_thread = threading.Thread(
+            target=_read_stdout,
+            name="hermes-claude-cli-stdout",
+            daemon=True,
+        )
+        stderr_thread = threading.Thread(
+            target=_read_stderr,
+            name="hermes-claude-cli-stderr",
+            daemon=True,
+        )
+        stdin_thread = (
+            threading.Thread(
+                target=_write_stdin,
+                name="hermes-claude-cli-stdin",
+                daemon=True,
+            )
+            if input_text is not None
+            else None
+        )
+
+        try:
+            stdout_thread.start()
+            stderr_thread.start()
+            if stdin_thread is not None:
+                stdin_thread.start()
+
+            deadline = time.monotonic() + float(timeout) if timeout is not None else None
+            while proc.poll() is None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    stdout_data = "".join(stdout_parts)
+                    stderr_data = "".join(stderr_parts)
+                    self._terminate_process_group(proc, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        self._terminate_process_group(proc, signal.SIGKILL)
+                        proc.wait()
+                    stdout_thread.join(timeout=1.0)
+                    stderr_thread.join(timeout=1.0)
+                    if stdin_thread is not None:
+                        stdin_thread.join(timeout=1.0)
+                    stdout_data = "".join(stdout_parts) or stdout_data
+                    stderr_data = "".join(stderr_parts) or stderr_data
+                    raise subprocess.TimeoutExpired(
+                        command,
+                        timeout,
+                        output=stdout_data,
+                        stderr=stderr_data,
+                    )
+                time.sleep(0.05)
+
+            stdout_thread.join(timeout=2.0)
+            stderr_thread.join(timeout=2.0)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=2.0)
+
+            stdout_data = "".join(stdout_parts)
+            stderr_data = "".join(stderr_parts)
+            completed = subprocess.CompletedProcess(
+                command,
+                proc.returncode,
+                stdout_data,
+                stderr_data,
+            )
+            if check and completed.returncode:
+                raise subprocess.CalledProcessError(
+                    completed.returncode,
+                    command,
+                    output=stdout_data,
+                    stderr=stderr_data,
+                )
+            return completed
+        finally:
+            with self._active_proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+
     def _write_mcp_config(
         self,
         tmp_path: Path,
@@ -880,6 +1326,8 @@ class ClaudeCliRuntime:
         *,
         user_task: str | None,
         progress_path: Path | None = None,
+        parent_tool_proxy_url: str | None = None,
+        parent_tool_proxy_token: str | None = None,
     ) -> Path:
         server_path = Path(__file__).resolve().parents[1] / "mcp_tools_serve.py"
         env = {
@@ -889,8 +1337,15 @@ class ClaudeCliRuntime:
             "HERMES_CLAUDE_CLI_MCP_TASK_ID": self.task_id,
             "HERMES_CLAUDE_CLI_MCP_USER_TASK": user_task or "",
         }
+        if self.enabled_toolsets is not None:
+            env["HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLSETS"] = json.dumps(self.enabled_toolsets)
+        if self.disabled_toolsets is not None:
+            env["HERMES_CLAUDE_CLI_MCP_DISABLED_TOOLSETS"] = json.dumps(self.disabled_toolsets)
         if progress_path is not None:
             env["HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH"] = str(progress_path)
+        if parent_tool_proxy_url and parent_tool_proxy_token:
+            env["HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_URL"] = parent_tool_proxy_url
+            env["HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TOKEN"] = parent_tool_proxy_token
         payload = {
             "mcpServers": {
                 "hermes": {
@@ -1007,6 +1462,8 @@ class ClaudeCliRuntime:
         kwargs = {}
         if "duration" in event:
             kwargs["duration"] = event.get("duration")
+        if "description" in event:
+            kwargs["description"] = event.get("description")
         if "is_error" in event:
             kwargs["is_error"] = event.get("is_error")
         try:
@@ -1053,6 +1510,8 @@ class ClaudeCliRuntime:
         usage: dict[str, int] = {}
         session_id = None
         is_error = False
+        internal_tool_events: list[dict[str, Any]] = []
+        tool_names_by_id: dict[str, str] = {}
         for raw_line in stdout.splitlines():
             line = raw_line.strip()
             if not line:
@@ -1074,6 +1533,13 @@ class ClaudeCliRuntime:
                 is_error = True
             if isinstance(event.get("usage"), dict):
                 usage = self._merge_usage(usage, event["usage"])
+            internal_tool_events.extend(
+                self._extract_internal_tool_events(
+                    event,
+                    session_id=session_id if isinstance(session_id, str) else None,
+                    tool_names_by_id=tool_names_by_id,
+                )
+            )
             event_type = str(event.get("type") or "")
             if event_type == "result" and isinstance(event.get("result"), str):
                 result_text = event["result"]
@@ -1093,7 +1559,92 @@ class ClaudeCliRuntime:
             "usage": usage,
             "session_id": session_id if isinstance(session_id, str) and session_id.strip() else None,
             "is_error": is_error,
+            "internal_tool_events": internal_tool_events,
         }
+
+    def _extract_internal_tool_events(
+        self,
+        event: dict[str, Any],
+        *,
+        session_id: str | None,
+        tool_names_by_id: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        message = event.get("message")
+        if not isinstance(message, dict):
+            return []
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+
+        extracted: list[dict[str, Any]] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            part_type = str(part.get("type") or "")
+            if part_type == "tool_use":
+                raw_name = str(part.get("name") or "")
+                tool_name = self._normalize_internal_tool_name(raw_name)
+                if not tool_name:
+                    continue
+                tool_call_id = str(part.get("id") or "").strip()
+                if not tool_call_id:
+                    tool_call_id = _sha256_text(_compact_runtime_json(part, limit=2048))[:24]
+                tool_names_by_id[tool_call_id] = tool_name
+                raw_input = part.get("input")
+                arguments = _json_safe_runtime_value(raw_input if raw_input is not None else {})
+                extracted.append(
+                    {
+                        "kind": "tool_call",
+                        "tool_call_id": tool_call_id,
+                        "tool_name": tool_name,
+                        "raw_tool_name": raw_name,
+                        "arguments": arguments,
+                        "session_id": session_id,
+                    }
+                )
+            elif part_type == "tool_result":
+                tool_call_id = str(part.get("tool_use_id") or part.get("toolUseId") or "").strip()
+                tool_name = tool_names_by_id.get(tool_call_id, "")
+                result_text = self._tool_result_text(part)
+                if not tool_call_id and not result_text:
+                    continue
+                extracted.append(
+                    {
+                        "kind": "tool_result",
+                        "tool_call_id": tool_call_id or _sha256_text(result_text)[:24],
+                        "tool_name": tool_name,
+                        "content": result_text,
+                        "is_error": bool(part.get("is_error") or part.get("isError")),
+                        "session_id": session_id,
+                    }
+                )
+        return extracted
+
+    def _normalize_internal_tool_name(self, raw_name: str) -> str | None:
+        if not raw_name.startswith("mcp__hermes__"):
+            return None
+        name = raw_name[len("mcp__hermes__"):].strip()
+        return name or None
+
+    def _tool_result_text(self, part: dict[str, Any]) -> str:
+        if "toolUseResult" in part:
+            return _compact_runtime_json(part.get("toolUseResult"), limit=_INTERNAL_TOOL_TEXT_LIMIT)
+        content = part.get("content")
+        if isinstance(content, str):
+            return _truncate_runtime_text(content, _INTERNAL_TOOL_TEXT_LIMIT)
+        if isinstance(content, list):
+            chunks: list[str] = []
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    chunks.append(item["text"])
+                elif isinstance(item, str):
+                    chunks.append(item)
+                elif item is not None:
+                    chunks.append(_compact_runtime_json(item, limit=2000))
+            return _truncate_runtime_text("\n".join(chunks), _INTERNAL_TOOL_TEXT_LIMIT)
+        if content is not None:
+            return _compact_runtime_json(content, limit=_INTERNAL_TOOL_TEXT_LIMIT)
+        return ""
 
     def _extract_text_delta(self, event: dict[str, Any]) -> str:
         delta = event.get("delta")
@@ -1155,6 +1706,9 @@ class ClaudeCliRuntime:
             reasoning_content=None,
             reasoning_details=None,
         )
+        internal_tool_events = output.get("internal_tool_events")
+        if isinstance(internal_tool_events, list) and internal_tool_events:
+            message._claude_cli_internal_tool_events = internal_tool_events
         return SimpleNamespace(
             id="claude-cli-response",
             model=model or "claude-cli",

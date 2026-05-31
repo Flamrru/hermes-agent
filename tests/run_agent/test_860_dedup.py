@@ -129,6 +129,57 @@ class TestFlushDeduplication:
             finally:
                 db.close()
 
+    def test_flush_persists_claude_cli_internal_tool_events_as_shadow_rows(self):
+        """Claude CLI MCP internals are searchable but not replayed as prompt history."""
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            db = SessionDB(db_path=db_path)
+            agent = self._make_agent(db)
+
+            messages = [
+                {"role": "user", "content": "run the smoke"},
+                {
+                    "role": "assistant",
+                    "content": "done",
+                    "_claude_cli_internal_tool_events": [
+                        {
+                            "kind": "tool_call",
+                            "tool_call_id": "toolu_shadow_1",
+                            "tool_name": "terminal",
+                            "arguments": {"command": "echo CLI_SHADOW_NEEDLE"},
+                            "session_id": "claude-sess-1",
+                        },
+                        {
+                            "kind": "tool_result",
+                            "tool_call_id": "toolu_shadow_1",
+                            "tool_name": "terminal",
+                            "content": "CLI_SHADOW_NEEDLE OK",
+                            "session_id": "claude-sess-1",
+                        },
+                    ],
+                },
+            ]
+
+            agent._flush_messages_to_session_db(messages, conversation_history=[])
+            agent._flush_messages_to_session_db(messages, conversation_history=[])
+
+            rows = db.get_messages(agent.session_id)
+            assert [row["role"] for row in rows] == ["user", "assistant", "tool", "assistant"]
+            assert rows[1]["observed"] == 1
+            assert rows[1]["tool_calls"][0]["function"]["name"] == "terminal"
+            assert rows[2]["observed"] == 1
+            assert rows[2]["content"] == "CLI_SHADOW_NEEDLE OK"
+            assert rows[3]["content"] == "done"
+            assert len(db.search_messages("CLI_SHADOW_NEEDLE")) >= 1
+
+            replay = db.get_messages_as_conversation(agent.session_id)
+            assert replay == [
+                {"role": "user", "content": "run the smoke"},
+                {"role": "assistant", "content": "done"},
+            ]
+
     def test_flush_reset_after_compression(self):
         """After compression creates a new session, flush index resets."""
         from hermes_state import SessionDB

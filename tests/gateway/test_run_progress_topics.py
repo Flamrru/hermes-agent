@@ -203,6 +203,39 @@ class DelayedProgressAgent:
         }
 
 
+class ToolActivityAgent:
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        cb = self.tool_progress_callback
+        assert cb is not None
+        cb("tool.started", "terminal", "sleep 120", {"command": "sleep 120"})
+        time.sleep(0.35)
+        cb(
+            "tool.activity",
+            "terminal",
+            "sleep 120",
+            {"command": "sleep 120"},
+            description="terminal command running (60s elapsed)",
+        )
+        time.sleep(0.35)
+        cb(
+            "tool.activity",
+            "terminal",
+            "sleep 120",
+            {"command": "sleep 120"},
+            description="terminal command running (70s elapsed)",
+        )
+        time.sleep(0.1)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
 class ManyProgressLinesAgent:
     """Emits enough tool-progress lines to exceed a single platform bubble."""
 
@@ -826,6 +859,27 @@ async def test_run_agent_rolls_progress_bubble_before_platform_limit(monkeypatch
     assert adapter.oversized_edits == []
     all_bubbles = [call["content"] for call in adapter.sent + adapter.edits]
     assert all(len(text) <= adapter.MAX_MESSAGE_LENGTH for text in all_bubbles)
+
+
+@pytest.mark.asyncio
+async def test_run_agent_updates_tool_activity_in_progress_bubble(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        ToolActivityAgent,
+        session_id="sess-tool-activity-progress",
+        config_data={"display": {"tool_progress": "all", "tool_preview_length": 0}},
+    )
+
+    assert result["final_response"] == "done"
+    assert adapter.sent
+    all_progress = [call["content"] for call in adapter.sent + adapter.edits]
+    assert any("terminal command running (70s elapsed)" in text for text in all_progress)
+    assert not any(
+        "terminal command running (60s elapsed)\n" in text
+        and "terminal command running (70s elapsed)" in text
+        for text in all_progress
+    )
 
 
 @pytest.mark.asyncio

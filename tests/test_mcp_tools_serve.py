@@ -4,18 +4,68 @@ import time
 import mcp_tools_serve
 
 
-def test_mcp_tool_filter_excludes_agent_loop_tools(monkeypatch):
+def test_mcp_tool_filter_includes_native_session_search_bridge(monkeypatch):
     defs = [
         {"type": "function", "function": {"name": "read_file", "description": "", "parameters": {"type": "object"}}},
         {"type": "function", "function": {"name": "memory", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "session_search", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "clarify", "description": "", "parameters": {"type": "object"}}},
         {"type": "function", "function": {"name": "delegate_task", "description": "", "parameters": {"type": "object"}}},
     ]
     monkeypatch.setattr("model_tools.get_tool_definitions", lambda quiet_mode=True: defs)
-    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS", json.dumps(["read_file", "memory", "delegate_task"]))
+    monkeypatch.setenv(
+        "HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS",
+        json.dumps(["read_file", "memory", "session_search", "clarify", "delegate_task"]),
+    )
 
     tools = mcp_tools_serve._mcp_tool_definitions()
 
-    assert [tool["name"] for tool in tools] == ["read_file", "memory"]
+    assert [tool["name"] for tool in tools] == ["read_file", "memory", "session_search"]
+
+
+def test_mcp_tool_filter_exposes_agent_loop_tools_when_parent_proxy_enabled(monkeypatch):
+    defs = [
+        {"type": "function", "function": {"name": "read_file", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "clarify", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "delegate_task", "description": "", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "todo", "description": "", "parameters": {"type": "object"}}},
+    ]
+    monkeypatch.setattr("model_tools.get_tool_definitions", lambda quiet_mode=True: defs)
+    monkeypatch.setenv(
+        "HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS",
+        json.dumps(["read_file", "clarify", "delegate_task", "todo"]),
+    )
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_URL", "http://127.0.0.1:1234")
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TOKEN", "token")
+
+    tools = mcp_tools_serve._mcp_tool_definitions()
+
+    assert [tool["name"] for tool in tools] == ["read_file", "clarify", "delegate_task", "todo"]
+
+
+def test_mcp_tool_definitions_pass_toolset_scope(monkeypatch):
+    captured = {}
+
+    def fake_get_tool_definitions(**kwargs):
+        captured.update(kwargs)
+        return [
+            {"type": "function", "function": {"name": "read_file", "description": "", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "write_file", "description": "", "parameters": {"type": "object"}}},
+        ]
+
+    monkeypatch.setattr("model_tools.get_tool_definitions", fake_get_tool_definitions)
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS", json.dumps(["read_file"]))
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLSETS", json.dumps(["file"]))
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_DISABLED_TOOLSETS", json.dumps(["terminal"]))
+
+    tools = mcp_tools_serve._mcp_tool_definitions()
+
+    assert [tool["name"] for tool in tools] == ["read_file"]
+    assert captured == {
+        "enabled_toolsets": ["file"],
+        "disabled_toolsets": ["terminal"],
+        "quiet_mode": True,
+    }
 
 
 def test_mcp_memory_tool_uses_profile_memory_store(monkeypatch, tmp_path):
@@ -32,6 +82,72 @@ def test_mcp_memory_tool_uses_profile_memory_store(monkeypatch, tmp_path):
     payload = json.loads(raw)
     assert payload["success"] is True
     assert "MCP memory smoke" in (tmp_path / "memories" / "MEMORY.md").read_text(encoding="utf-8")
+
+
+def test_mcp_session_search_tool_uses_native_recall_layer(monkeypatch):
+    captured = {}
+
+    def fake_session_search(**kwargs):
+        captured.update(kwargs)
+        return json.dumps({"success": True, "mode": "discover", "results": []})
+
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID", "sess-current")
+    monkeypatch.setattr("tools.session_search_tool.session_search", fake_session_search)
+
+    raw = mcp_tools_serve._call_session_search_tool(
+        {
+            "query": "zigarren guide",
+            "limit": "5",
+            "sort": "newest",
+            "role_filter": "user,assistant",
+        }
+    )
+
+    payload = json.loads(raw)
+    assert payload["success"] is True
+    assert captured == {
+        "query": "zigarren guide",
+        "role_filter": "user,assistant",
+        "limit": 5,
+        "session_id": None,
+        "around_message_id": None,
+        "window": 5,
+        "sort": "newest",
+        "current_session_id": "sess-current",
+    }
+
+
+def test_mcp_parent_tool_proxy_forwards_call(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return json.dumps({"ok": True, "result": "proxied ok"}).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        captured["timeout"] = timeout
+        return FakeResponse()
+
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TOKEN", "secret")
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    raw = mcp_tools_serve._call_parent_tool_proxy("terminal", {"command": "pwd"})
+
+    assert raw == "proxied ok"
+    assert captured["url"] == "http://127.0.0.1:9999/call"
+    assert captured["headers"]["Authorization"] == "Bearer secret"
+    assert captured["payload"]["name"] == "terminal"
+    assert captured["payload"]["arguments"] == {"command": "pwd"}
 
 
 def test_mcp_progress_event_writes_jsonl(monkeypatch, tmp_path):

@@ -1032,6 +1032,8 @@ def try_recover_primary_transport(
                 cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
+                enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
             )
         else:
             agent.client = agent._create_openai_client(
@@ -1219,6 +1221,8 @@ def restore_primary_runtime(agent) -> bool:
                 cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
+                enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
             )
         else:
             agent.client = agent._create_openai_client(
@@ -1982,6 +1986,8 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
                 cwd=runtime_cwd,
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
+                enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
             )
         elif (new_provider or "").strip().lower() == "moa":
             from agent.moa_loop import MoAClient

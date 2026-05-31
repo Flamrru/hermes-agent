@@ -102,6 +102,24 @@ def _session_source_for_agent(platform: Optional[str]) -> str:
     return platform or "cli"
 
 
+_CLAUDE_CLI_SHADOW_PLATFORM_PREFIX = "claude-cli:"
+_CLAUDE_CLI_SHADOW_CONTENT_LIMIT = 12000
+
+
+def _shadow_text(value: Any, *, limit: int = _CLAUDE_CLI_SHADOW_CONTENT_LIMIT) -> str:
+    text = str(value if value is not None else "")
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n[truncated {len(text) - limit} chars]"
+
+
+def _shadow_args_json(value: Any) -> str:
+    try:
+        return json.dumps(value if value is not None else {}, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return json.dumps({"value": str(value)}, ensure_ascii=False, sort_keys=True)
+
+
 # OpenAI lazy proxy + safe stdio + proxy URL helpers — see agent/process_bootstrap.py.
 # `OpenAI` is re-exported here so `patch("run_agent.OpenAI", ...)` in tests works.
 # The other `# noqa: F401` re-exports below cover names accessed via
@@ -1752,6 +1770,74 @@ class AIAgent:
         from agent.agent_runtime_helpers import repair_message_sequence
         return repair_message_sequence(self, messages)
 
+    def _flush_claude_cli_internal_tool_events_to_session_db(
+        self,
+        events: Any,
+    ) -> None:
+        """Persist Claude CLI's internal Hermes MCP tool transcript as observed rows.
+
+        Claude Code executes MCP tools inside the CLI process. These events
+        should be visible to Hermes search/audit like native tool rows, but
+        must not be replayed into the next prompt because Claude CLI already
+        owns that internal transcript through its resume session.
+        """
+        if not self._session_db or not isinstance(events, list):
+            return
+        for idx, event in enumerate(events):
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("kind") or "").strip()
+            tool_name = str(event.get("tool_name") or "").strip()
+            tool_call_id = str(event.get("tool_call_id") or "").strip()
+            cli_session_id = str(event.get("session_id") or "").strip() or "unknown"
+            if not kind or not tool_call_id:
+                continue
+            platform_message_id = (
+                f"{_CLAUDE_CLI_SHADOW_PLATFORM_PREFIX}"
+                f"{cli_session_id}:{tool_call_id}:{idx}:{kind}"
+            )
+            try:
+                exists = getattr(self._session_db, "message_platform_id_exists", None)
+                if callable(exists) and exists(self.session_id, platform_message_id):
+                    continue
+                if kind == "tool_call":
+                    arguments = event.get("arguments") if "arguments" in event else {}
+                    arguments_json = _shadow_args_json(arguments)
+                    self._session_db.append_message(
+                        session_id=self.session_id,
+                        role="assistant",
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": tool_call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": tool_name,
+                                    "arguments": arguments_json,
+                                },
+                            }
+                        ],
+                        platform_message_id=platform_message_id,
+                        observed=True,
+                    )
+                elif kind == "tool_result":
+                    self._session_db.append_message(
+                        session_id=self.session_id,
+                        role="tool",
+                        content=_shadow_text(event.get("content")),
+                        tool_name=tool_name or None,
+                        tool_call_id=tool_call_id,
+                        platform_message_id=platform_message_id,
+                        observed=True,
+                    )
+            except Exception as exc:
+                if "UNIQUE constraint failed" not in str(exc):
+                    logger.debug(
+                        "Claude CLI shadow transcript append failed: %s",
+                        exc,
+                        exc_info=True,
+                    )
+
     def _flush_messages_to_session_db(self, messages: List[Dict], conversation_history: List[Dict] = None):
         """Persist any un-flushed messages to the SQLite session store.
 
@@ -1856,6 +1942,10 @@ class AIAgent:
                     msg[_DB_PERSISTED_MARKER] = True
                     continue
                 role = msg.get("role", "unknown")
+                if role == "assistant" and msg.get("_claude_cli_internal_tool_events"):
+                    self._flush_claude_cli_internal_tool_events_to_session_db(
+                        msg.get("_claude_cli_internal_tool_events")
+                    )
                 content = msg.get("content")
                 _row_timestamp = msg.get("timestamp")
                 # Apply the persist override to THIS row's written values only
@@ -2594,6 +2684,9 @@ class AIAgent:
                 # internal retry state, never durable transcript content.
                 if _is_ephemeral_scaffolding(msg):
                     continue
+                if isinstance(msg, dict) and "_claude_cli_internal_tool_events" in msg:
+                    msg = dict(msg)
+                    msg.pop("_claude_cli_internal_tool_events", None)
                 if msg.get("role") == "assistant" and msg.get("content"):
                     msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])

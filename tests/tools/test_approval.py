@@ -2200,6 +2200,26 @@ class TestApprovalTimeoutIsNotConsent:
         # The notify_cb DID fire — we did try to ask the user.
         assert len(notified) == 1
 
+    def test_notify_failure_blocks_execute_code_immediately(self, monkeypatch):
+        """If the gateway cannot deliver approval, execute_code must not hang."""
+        from tools import approval as mod
+
+        self._force_short_timeout(monkeypatch, seconds=30)
+
+        def _notify(_data):
+            raise RuntimeError("no status adapter")
+
+        mod.register_gateway_notify(self.SESSION_KEY, _notify)
+
+        started = time.monotonic()
+        result = mod.check_execute_code_guard("import os\nprint(os.getcwd())", "local")
+
+        assert time.monotonic() - started < 1.0
+        assert result["approved"] is False
+        assert result.get("outcome") == "notify_failed"
+        assert result.get("user_consent") is False
+        assert "Failed to send execute_code approval request" in result["message"]
+
     def test_timeout_message_is_emphatic_against_retry_and_rephrase(self, monkeypatch):
         """The BLOCKED message must explicitly tell the agent not to rephrase.
 

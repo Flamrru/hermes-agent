@@ -1780,6 +1780,10 @@ class MessageEvent:
 
     # Timestamps
     timestamp: datetime = field(default_factory=datetime.now)
+
+    # Local diagnostics can inject a full gateway turn without sending
+    # progress/status/streaming bubbles back through the live platform adapter.
+    suppress_platform_delivery: bool = False
     
     def is_command(self) -> bool:
         """Check if this is a command message (e.g., /new, /reset)."""

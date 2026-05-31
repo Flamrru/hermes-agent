@@ -22,6 +22,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Dict, Optional
 
@@ -268,11 +269,28 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
                 cwd=resolve_agent_runtime_cwd(),
                 session_key=getattr(agent, "_gateway_session_key", None),
                 session_id=getattr(agent, "session_id", None),
+                enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+                disabled_toolsets=getattr(agent, "disabled_toolsets", None),
             )
+        def _claude_cli_stream_callback(text):
+            if text is None:
+                cb = getattr(agent, "stream_delta_callback", None)
+                if cb is not None:
+                    try:
+                        cb(None)
+                    except Exception:
+                        pass
+                return
+            agent._fire_stream_delta(text)
+
         return agent._claude_cli_runtime.complete(
             **api_kwargs,
             timeout=get_provider_request_timeout(agent.provider, agent.model),
-            stream_callback=getattr(agent, "stream_delta_callback", None),
+            stream_callback=(
+                _claude_cli_stream_callback
+                if agent._has_stream_consumers()
+                else None
+            ),
         )
     if agent.api_mode == "anthropic_messages":
         return agent._anthropic_messages_create(api_kwargs)
@@ -435,6 +453,7 @@ def interruptible_api_call(agent, api_kwargs: dict):
         return now - _call_start, ""
 
     claude_cli_api_kwargs = api_kwargs
+    claude_cli_parent_tool_proxy_cm = None
     if agent.api_mode == "claude_cli":
         claude_cli_api_kwargs = dict(api_kwargs)
         original_tool_progress_callback = claude_cli_api_kwargs.get("tool_progress_callback")
@@ -448,7 +467,11 @@ def interruptible_api_call(agent, api_kwargs: dict):
         ):
             name = str(tool_name or "tool")
             event = str(event_type or "tool.progress")
-            _touch_provider_activity(f"claude cli {event}: {name}")
+            detail = str(kwargs.get("description") or preview or "").strip()
+            if detail:
+                _touch_provider_activity(f"claude cli {event}: {name} — {detail[:160]}")
+            else:
+                _touch_provider_activity(f"claude cli {event}: {name}")
             if callable(original_tool_progress_callback):
                 return original_tool_progress_callback(
                     event_type, tool_name, preview, args, **kwargs
@@ -459,6 +482,24 @@ def interruptible_api_call(agent, api_kwargs: dict):
         # gateway tool progress is disabled, Hermes still needs MCP progress as
         # a liveness signal so long tool runs are not killed as stale.
         claude_cli_api_kwargs["tool_progress_callback"] = _claude_cli_tool_progress_callback
+        proxy_enabled = os.getenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY", "1").strip().lower()
+        has_cli_tools = bool(claude_cli_api_kwargs.get("tools"))
+        can_proxy_tools = callable(getattr(agent, "_execute_tool_calls", None))
+        if has_cli_tools and can_proxy_tools and proxy_enabled not in {"0", "false", "no", "off"}:
+            try:
+                from agent.claude_cli_tool_proxy import ClaudeCliParentToolProxy
+
+                claude_cli_parent_tool_proxy_cm = ClaudeCliParentToolProxy(
+                    agent,
+                    task_id=str(
+                        getattr(agent, "_current_task_id", "")
+                        or getattr(agent, "session_id", "")
+                        or claude_cli_api_kwargs.get("task_id")
+                        or ""
+                    ),
+                )
+            except Exception:
+                logger.debug("Could not prepare Claude CLI parent tool proxy", exc_info=True)
 
     def _set_request_client(client):
         with request_client_lock:
@@ -501,21 +542,47 @@ def interruptible_api_call(agent, api_kwargs: dict):
         else:
             agent._close_request_openai_client(request_client, reason=reason)
 
+    def _abort_claude_cli_runtime(reason: str) -> bool:
+        runtime = getattr(agent, "_claude_cli_runtime", None)
+        abort = getattr(runtime, "abort_active", None)
+        if callable(abort):
+            try:
+                return bool(abort(reason=reason))
+            except TypeError:
+                return bool(abort(reason))
+            except Exception:
+                return False
+        return False
+
+    def _claude_cli_runtime_active() -> bool:
+        runtime = getattr(agent, "_claude_cli_runtime", None)
+        active = getattr(runtime, "is_active", None)
+        if callable(active):
+            try:
+                return bool(active())
+            except Exception:
+                return False
+        return False
+
     def _call():
         try:
             # _set_request_client registers each per-request OpenAI client with
             # the stranger-thread abort machinery above; the shared dispatch
             # helper builds it via this callback so the interrupt / stale-call
             # detectors can force-close the worker's connection.
-            result["response"] = _dispatch_nonstreaming_api_request(
-                agent,
-                claude_cli_api_kwargs,
-                make_client=lambda reason: _set_request_client(
-                    agent._create_request_openai_client(
-                        reason=reason, api_kwargs=api_kwargs
-                    )
-                ),
-            )
+            with (claude_cli_parent_tool_proxy_cm or nullcontext()) as parent_proxy:
+                if parent_proxy is not None:
+                    claude_cli_api_kwargs["parent_tool_proxy_url"] = parent_proxy.url
+                    claude_cli_api_kwargs["parent_tool_proxy_token"] = parent_proxy.token
+                result["response"] = _dispatch_nonstreaming_api_request(
+                    agent,
+                    claude_cli_api_kwargs,
+                    make_client=lambda reason: _set_request_client(
+                        agent._create_request_openai_client(
+                            reason=reason, api_kwargs=api_kwargs
+                        )
+                    ),
+                )
         except Exception as e:
             # If the request was cancelled by the main thread's interrupt
             # handler, the transport error is the expected consequence of our
@@ -745,10 +812,10 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 )
             break
 
-        # Stale-call detector: kill the connection if no response
-        # arrives within the configured timeout. Claude CLI can execute Hermes
-        # MCP tools inside the subprocess while this parent call is waiting for
-        # final stdout, so use MCP progress as the stale clock for that runtime.
+        # Stale-call detector: kill network connections if no response arrives
+        # within the configured timeout. Claude CLI is local process transport:
+        # if the process is still alive, keep waiting and let the CLI finish.
+        # MCP progress still refreshes the liveness clock when tools run.
         _stale_elapsed = _elapsed
         _last_provider_activity = ""
         if agent.api_mode == "claude_cli":
@@ -756,6 +823,27 @@ def interruptible_api_call(agent, api_kwargs: dict):
 
         if _stale_elapsed > _stale_timeout:
             _est_ctx = estimate_request_context_tokens(api_kwargs)
+            if agent.api_mode == "claude_cli" and _claude_cli_runtime_active():
+                logger.warning(
+                    "Claude CLI call has no provider/tool activity for %.0fs "
+                    "(threshold %.0fs, wall=%.0fs), but the CLI process is "
+                    "still alive. Continuing to wait. model=%s context=~%s tokens.",
+                    _stale_elapsed,
+                    _stale_timeout,
+                    _elapsed,
+                    api_kwargs.get("model", "unknown"),
+                    f"{_est_ctx:,}",
+                )
+                try:
+                    agent._buffer_status(
+                        f"⏳ Claude CLI läuft noch ({int(_elapsed)}s wall, "
+                        f"{int(_stale_elapsed)}s ohne sichtbare Aktivität). "
+                        "Ich warte weiter statt abzubrechen."
+                    )
+                except Exception:
+                    pass
+                _touch_provider_activity("claude cli process still running")
+                continue
             _silent_hint: Optional[str] = None
             _hint_fn = getattr(agent, "_codex_silent_hang_hint", None)
             if callable(_hint_fn):
@@ -790,6 +878,8 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 if agent.api_mode == "anthropic_messages":
                     agent._anthropic_client.close()
                     agent._rebuild_anthropic_client()
+                elif agent.api_mode == "claude_cli":
+                    _abort_claude_cli_runtime("stale_call_kill")
                 else:
                     _close_request_client_once("stale_call_kill")
             except Exception:
@@ -802,7 +892,19 @@ def interruptible_api_call(agent, api_kwargs: dict):
             )
             # Wait briefly for the thread to notice the closed connection.
             t.join(timeout=2.0)
-            if result["error"] is None and result["response"] is None:
+            if agent.api_mode == "claude_cli" and result["response"] is None:
+                if _silent_hint:
+                    result["error"] = TimeoutError(
+                        f"Claude CLI call timed out after {int(_stale_elapsed)}s "
+                        f"with no provider activity (threshold: {int(_stale_timeout)}s). "
+                        f"{_silent_hint}"
+                    )
+                else:
+                    result["error"] = TimeoutError(
+                        f"Claude CLI call timed out after {int(_stale_elapsed)}s "
+                        f"with no provider activity (threshold: {int(_stale_timeout)}s)"
+                    )
+            elif result["error"] is None and result["response"] is None:
                 if _silent_hint:
                     result["error"] = TimeoutError(
                         f"Non-streaming API call timed out after {int(_stale_elapsed)}s "
@@ -832,6 +934,8 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 if agent.api_mode == "anthropic_messages":
                     agent._anthropic_client.close()
                     agent._rebuild_anthropic_client()
+                elif agent.api_mode == "claude_cli":
+                    _abort_claude_cli_runtime("interrupt_abort")
                 else:
                     _close_request_client_once("interrupt_abort")
             except Exception:
@@ -1283,6 +1387,10 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     codex_message_items = getattr(assistant_message, "codex_message_items", None)
     if codex_message_items:
         msg["codex_message_items"] = codex_message_items
+
+    claude_cli_events = getattr(assistant_message, "claude_cli_internal_tool_events", None)
+    if claude_cli_events:
+        msg["_claude_cli_internal_tool_events"] = claude_cli_events
 
     if assistant_tool_calls:
         tool_calls = []

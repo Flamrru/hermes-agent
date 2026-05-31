@@ -637,6 +637,7 @@ _SENSITIVE_PATH_PREFIXES = (
     "/private/etc/", "/private/var/",
 )
 _SENSITIVE_EXACT_PATHS = {"/var/run/docker.sock", "/run/docker.sock"}
+_MACOS_TEMP_PATH_PREFIXES = ("/private/var/folders/", "/var/folders/")
 
 _hermes_config_resolved: str | None = None
 _hermes_config_resolved_loaded = False
@@ -666,6 +667,10 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
     except (OSError, ValueError):
         resolved = filepath
     normalized = os.path.normpath(_expand_tilde(filepath))
+    if resolved.startswith(_MACOS_TEMP_PATH_PREFIXES) or normalized.startswith(
+        _MACOS_TEMP_PATH_PREFIXES
+    ):
+        return None
     _err = (
         f"Refusing to write to sensitive system path: {filepath}\n"
         "Use the terminal tool with sudo if you need to modify system files."

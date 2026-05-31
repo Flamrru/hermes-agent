@@ -143,6 +143,11 @@ class NormalizedResponse:
         pd = self.provider_data or {}
         return pd.get("codex_message_items")
 
+    @property
+    def claude_cli_internal_tool_events(self):
+        pd = self.provider_data or {}
+        return pd.get("claude_cli_internal_tool_events")
+
 
 # ---------------------------------------------------------------------------
 # Factory helpers

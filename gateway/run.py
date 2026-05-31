@@ -774,6 +774,7 @@ def _build_replay_entry(
 _TELEGRAM_OBSERVED_CONTEXT_PROMPT_MARKER = "observed Telegram group context"
 _OBSERVED_GROUP_CONTEXT_HEADER = "[Observed Telegram group context - context only, not requests]"
 _CURRENT_ADDRESSED_MESSAGE_HEADER = "[Current addressed message - answer only this unless it explicitly asks you to use the observed context]"
+_CLAUDE_CLI_SHADOW_PLATFORM_PREFIX = "claude-cli:"
 
 
 def _uses_telegram_observed_group_context(channel_prompt: Optional[str]) -> bool:
@@ -853,6 +854,9 @@ def _build_gateway_agent_history(
         if role == "system":
             continue
 
+        platform_message_id = msg.get("platform_message_id") or msg.get("message_id")
+        if isinstance(platform_message_id, str) and platform_message_id.startswith(_CLAUDE_CLI_SHADOW_PLATFORM_PREFIX):
+            continue
         content = msg.get("content")
         if inject_timestamps and role == "user" and isinstance(content, str):
             content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
@@ -3111,6 +3115,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         # Track background tasks to prevent garbage collection mid-execution
         self._background_tasks: set = set()
+        self._smoke_control = None
 
         # scale-to-zero (Phase 0, F13): gateway-scoped "last inbound seen" clock.
         # There is no such clock today (only a per-agent _last_activity_ts), so the
@@ -7248,6 +7253,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         self._wire_teams_pipeline_runtime()
 
         self._running = True
+        try:
+            from gateway.smoke_control import GatewaySmokeControlServer
+            self._smoke_control = GatewaySmokeControlServer(self)
+            await self._smoke_control.start()
+            logger.info("Gateway smoke control listening on loopback")
+        except Exception as e:
+            self._smoke_control = None
+            logger.warning("Gateway smoke control unavailable: %s", e)
         self._update_runtime_status("running")
         
         # Emit gateway:startup hook
@@ -8121,6 +8134,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             self._running = False
             self._draining = True
+            smoke_control = getattr(self, "_smoke_control", None)
+            self._smoke_control = None
+            if smoke_control is not None:
+                try:
+                    await smoke_control.stop()
+                except Exception as e:
+                    logger.debug("Gateway smoke control shutdown failed: %s", e)
 
             # Notify all chats with active agents BEFORE draining.
             # Adapters are still connected here, so messages can be sent.
@@ -10777,6 +10797,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         _msg_preview = (event.text or "")[:80].replace("\n", " ")
         _reply_id = getattr(event, "reply_to_message_id", None)
         _reply_txt = (getattr(event, "reply_to_text", None) or "")[:80].replace("\n", " ")
+        _suppress_platform_delivery = bool(getattr(event, "suppress_platform_delivery", False))
         logger.info(
             "inbound message: platform=%s user=%s chat=%s msg=%r reply_to_id=%s reply_to_text=%r",
             _platform_name, source.user_name or source.user_id or "unknown",
@@ -10995,7 +11016,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     and had_activity
                     and platform_name not in policy.notify_exclude_platforms
                 )
-                if should_notify:
+                if should_notify and not _suppress_platform_delivery:
                     adapter = self._adapter_for_source(source)
                     if adapter:
                         if reset_reason == "suspended":
@@ -11430,7 +11451,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             "configuration."
                                         )
                                         try:
-                                            _adapter = self._adapter_for_source(source)
+                                            _adapter = (
+                                                None
+                                                if _suppress_platform_delivery
+                                                else self._adapter_for_source(source)
+                                            )
                                             if _adapter and source.chat_id:
                                                 await _adapter.send(source.chat_id, _warn_msg, metadata=_hyg_meta)
                                         except Exception as _werr:
@@ -11454,7 +11479,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             "check `auxiliary.compression.model` in config.yaml."
                                         )
                                         try:
-                                            _adapter = self._adapter_for_source(source)
+                                            _adapter = (
+                                                None
+                                                if _suppress_platform_delivery
+                                                else self._adapter_for_source(source)
+                                            )
                                             if _adapter and source.chat_id:
                                                 await _adapter.send(source.chat_id, _aux_msg, metadata=_hyg_meta)
                                         except Exception as _werr:
@@ -11516,7 +11545,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         
         # One-time prompt if no home channel is set for this platform
         # Skip for webhooks - they deliver directly to configured targets (github_comment, etc.)
-        if not history and source.platform and source.platform != Platform.LOCAL and source.platform != Platform.WEBHOOK:
+        if (
+            not history
+            and not _suppress_platform_delivery
+            and source.platform
+            and source.platform != Platform.LOCAL
+            and source.platform != Platform.WEBHOOK
+        ):
             platform_name = source.platform.value
             env_key = _home_target_env_var(platform_name)
             if not os.getenv(env_key):
@@ -11611,7 +11646,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # event so deferred post-delivery callbacks can be released by the
         # same run that registered them.
         self._bind_adapter_run_generation(
-            self._adapter_for_source(source),
+            None if _suppress_platform_delivery else self._adapter_for_source(source),
             session_key,
             run_generation,
         )
@@ -11647,11 +11682,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 moa_config=getattr(event, "_moa_config", None),
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                suppress_platform_delivery=_suppress_platform_delivery,
             )
 
             # Stop persistent typing indicator now that the agent is done
             try:
-                _typing_adapter = self._adapter_for_source(source)
+                _typing_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                 if _typing_adapter and hasattr(_typing_adapter, "stop_typing"):
                     await _typing_adapter.stop_typing(source.chat_id)
             except Exception:
@@ -12157,7 +12193,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # Auto voice reply: send TTS audio before the text response
             _already_sent = bool(agent_result.get("already_sent"))
-            if self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent):
+            if (
+                not _suppress_platform_delivery
+                and self._should_send_voice_reply(event, response, agent_messages, already_sent=_already_sent)
+            ):
                 await self._send_voice_reply(event, response)
 
             # If streaming already delivered the response, extract and
@@ -12173,7 +12212,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # users see the agent "stop responding without explanation."
             if agent_result.get("already_sent") and not agent_result.get("failed"):
                 if response:
-                    _media_adapter = self._adapter_for_source(source)
+                    _media_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                     if _media_adapter:
                         await self._deliver_media_from_response(
                             response, event, _media_adapter,
@@ -12184,7 +12223,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # still surface the runtime metadata on the final reply.
                 if _footer_line:
                     try:
-                        _foot_adapter = self._adapter_for_source(source)
+                        _foot_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                         if _foot_adapter:
                             await _foot_adapter.send(
                                 source.chat_id,
@@ -12200,7 +12239,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         except Exception as e:
             # Stop typing indicator on error too
             try:
-                _err_adapter = self._adapter_for_source(source)
+                _err_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                 if _err_adapter and hasattr(_err_adapter, "stop_typing"):
                     await _err_adapter.stop_typing(source.chat_id)
             except Exception:
@@ -16943,6 +16982,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[str] = None,
         persist_user_timestamp: Optional[float] = None,
+        suppress_platform_delivery: bool = False,
     ) -> Dict[str, Any]:
         """Profile-scoping wrapper around the agent run.
 
@@ -16961,6 +17001,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                suppress_platform_delivery=suppress_platform_delivery,
             )
 
         profile_home = self._resolve_profile_home_for_source(source)
@@ -16972,6 +17013,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 channel_prompt=channel_prompt, moa_config=moa_config,
                 persist_user_message=persist_user_message,
                 persist_user_timestamp=persist_user_timestamp,
+                suppress_platform_delivery=suppress_platform_delivery,
             )
 
     def _resolve_profile_home_for_source(self, source: SessionSource) -> "Path":
@@ -17004,6 +17046,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         moa_config: Optional[dict] = None,
         persist_user_message: Optional[str] = None,
         persist_user_timestamp: Optional[float] = None,
+        suppress_platform_delivery: bool = False,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -17032,6 +17075,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         from run_agent import AIAgent
         import queue
+
+        _suppress_platform_delivery = bool(suppress_platform_delivery)
 
         def _run_still_current() -> bool:
             if run_generation is None or not session_key:
@@ -17140,7 +17185,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Disable tool progress for webhooks - they don't support message editing,
         # so each progress line would be sent as a separate message.
         from gateway.config import Platform
-        tool_progress_enabled = progress_mode not in {"off", "log"} and source.platform != Platform.WEBHOOK
+        tool_progress_enabled = (
+            progress_mode not in {"off", "log"}
+            and source.platform != Platform.WEBHOOK
+            and not _suppress_platform_delivery
+        )
         # "log" mode: tool calls are written to ~/.hermes/logs/tool_calls.log
         # instead of the chat (#3459 / #3458). Gateway-only by design.
         log_mode_enabled = progress_mode == "log" and source.platform != Platform.WEBHOOK
@@ -17156,6 +17205,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         interim_assistant_messages_enabled = (
             source.platform != Platform.WEBHOOK
             and interim_assistant_messages_mode != "off"
+            and not _suppress_platform_delivery
         )
         # thinking_progress is independent — if enabled, we need the progress
         # queue even when tool_progress is off (thinking relay uses same infra).
@@ -17167,7 +17217,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             require_platform_override_for={Platform.MATTERMOST},
         )
         _thinking_enabled = _thinking_mode != "off"
-        needs_progress_queue = tool_progress_enabled or _thinking_enabled
+        needs_progress_queue = tool_progress_enabled or (
+            _thinking_enabled and not _suppress_platform_delivery
+        )
 
 
         # Queue for progress messages (thread-safe)
@@ -17306,7 +17358,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if not tool_progress_enabled:
                 return
 
-            # Only act on tool.started events (ignore tool.completed, reasoning.available, etc.)
+            if event_type == "tool.activity":
+                from agent.display import get_tool_emoji, get_tool_preview_max_len
+
+                emoji = get_tool_emoji(tool_name, default="⚙️")
+                _pl = get_tool_preview_max_len()
+                preview_cap = _pl if _pl > 0 else 120
+                desc_cap = max(80, preview_cap)
+
+                def _clip_progress_part(value, cap: int) -> str:
+                    text = str(value or "").strip()
+                    if not text:
+                        return ""
+                    if cap > 3 and len(text) > cap:
+                        return text[:cap - 3] + "..."
+                    return text
+
+                activity_preview = _clip_progress_part(preview, preview_cap)
+                activity_desc = _clip_progress_part(kwargs.get("description"), desc_cap)
+                parts = []
+                if activity_preview:
+                    parts.append(f"\"{activity_preview}\"")
+                if activity_desc:
+                    parts.append(activity_desc)
+                if not parts:
+                    return
+                prefix = f"{emoji} {tool_name}:"
+                msg = f"{prefix} " + " — ".join(parts)
+                progress_queue.put(("__activity__", prefix, msg))
+                return
+
+            # Only act on visible lifecycle events here. tool.completed is used
+            # above for onboarding, but normal progress bubbles stay compact.
             if event_type not in {"tool.started",}:
                 return
 
@@ -17609,6 +17692,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             def _progress_text(lines: list) -> str:
                 return "\n".join(str(line) for line in lines)
 
+            def _replace_or_append_progress_line(prefix: str, msg: str) -> str:
+                for idx in range(len(progress_lines) - 1, -1, -1):
+                    if str(progress_lines[idx]).startswith(prefix):
+                        progress_lines[idx] = msg
+                        return msg
+                progress_lines.append(msg)
+                return msg
+
             def _split_progress_groups(lines: list) -> list[list]:
                 """Partition progress lines into platform-sized editable bubbles."""
                 groups: list[list] = []
@@ -17712,6 +17803,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         if progress_lines:
                             progress_lines[-1] = f"{base_msg} (×{count + 1})"
                         msg = progress_lines[-1] if progress_lines else base_msg
+                    elif isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__activity__":
+                        _, prefix, activity_msg = raw
+                        msg = _replace_or_append_progress_line(str(prefix), str(activity_msg))
                     elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                         # Content bubble just landed on the platform — close off
                         # the current tool-progress bubble so the next tool
@@ -17834,6 +17928,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                 if progress_lines:
                                     progress_lines[-1] = f"{base_msg} (×{count + 1})"
                                     await _roll_progress_overflow_if_needed()
+                            elif isinstance(raw, tuple) and len(raw) == 3 and raw[0] == "__activity__":
+                                _, prefix, activity_msg = raw
+                                _replace_or_append_progress_line(str(prefix), str(activity_msg))
+                                await _roll_progress_overflow_if_needed()
                             elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0] == "__reset__":
                                 # Content-bubble marker during drain: close off
                                 # the current progress bubble and start a fresh
@@ -17916,7 +18014,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 logger.debug("event_callback hook error: %s", _e)
 
         # Bridge sync status_callback → async adapter.send for context pressure
-        _status_adapter = self._adapter_for_source(source)
+        _status_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
         _status_chat_id = source.chat_id
         if source.platform == Platform.FEISHU and source.thread_id and event_message_id:
             # Feishu topics only keep messages inside the topic when they are
@@ -18056,6 +18154,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if _plat_streaming is None
                 else bool(_plat_streaming)
             )
+            if _suppress_platform_delivery:
+                _streaming_enabled = False
             _want_stream_deltas = _streaming_enabled
             _want_interim_messages = interim_assistant_messages_enabled
             _want_interim_consumer = _want_interim_messages
@@ -18609,6 +18709,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 UX.  Otherwise fall back to a plain text message with
                 ``/approve`` instructions.
                 """
+                if not _status_adapter:
+                    raise RuntimeError("approval request cannot be delivered without a status adapter")
                 # Pause the typing indicator while the agent waits for
                 # user approval.  Critical for Slack's Assistant API where
                 # assistant_threads_setStatus disables the compose box — the
@@ -18684,10 +18786,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         logger=logger,
                         log_message="Approval text-send scheduling error",
                     )
-                    if _approval_send_fut is not None:
-                        _approval_send_fut.result(timeout=15)
+                    if _approval_send_fut is None:
+                        raise RuntimeError("approval text-send scheduling failed")
+                    _approval_send_result = _approval_send_fut.result(timeout=15)
+                    if getattr(_approval_send_result, "success", True) is False:
+                        raise RuntimeError(
+                            f"approval text-send failed: {_approval_send_result.error}"
+                        )
                 except Exception as _e:
                     logger.error("Failed to send approval request: %s", _e)
+                    raise
 
             # Keep real user text separate from API-only recovery guidance.  If
             # an auto-continue note is prepended below, persist the original
@@ -19347,12 +19455,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         )
         if _long_running_mode == "off":
             _NOTIFY_INTERVAL = None
+        if _suppress_platform_delivery:
+            _NOTIFY_INTERVAL = None
         _notify_start = time.time()
 
         async def _notify_long_running():
             if _NOTIFY_INTERVAL is None:
                 return  # Notifications disabled (gateway_notify_interval: 0)
-            _notify_adapter = self._adapter_for_source(source)
+            _notify_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
             if not _notify_adapter:
                 return
             # Track the heartbeat message id so we can edit-in-place on
@@ -19537,7 +19647,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if (not _warning_fired and _agent_warning is not None
                             and _idle_secs >= _agent_warning):
                         _warning_fired = True
-                        _warn_adapter = self._adapter_for_source(source)
+                        _warn_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                         if _warn_adapter:
                             _elapsed_warn = int(_agent_warning // 60) or 1
                             _remaining_mins = int((_agent_timeout - _agent_warning) // 60) or 1
@@ -19674,7 +19784,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # Check if we were interrupted OR have a queued message (/queue).
             result = result_holder[0]
-            adapter = self._adapter_for_source(source)
+            adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
             
             # Get pending message from adapter.
             # Use session_key (not source.chat_id) to match adapter's storage keys.
@@ -19805,7 +19915,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         "queueing message instead of recursing.",
                         _interrupt_depth, session_key,
                     )
-                    adapter = self._adapter_for_source(source)
+                    adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                     if adapter and pending_event:
                         merge_pending_message_event(adapter._pending_messages, session_key, pending_event)
                     elif adapter and hasattr(adapter, 'queue_message'):
@@ -19924,7 +20034,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # Restart typing indicator so the user sees activity while
                 # the follow-up turn runs.  The outer _process_message_background
                 # typing task is still alive but may be stale.
-                _followup_adapter = self._adapter_for_source(source)
+                _followup_adapter = None if _suppress_platform_delivery else self._adapter_for_source(source)
                 if _followup_adapter:
                     try:
                         await _followup_adapter.send_typing(
@@ -19961,6 +20071,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _interrupt_depth=_interrupt_depth + 1,
                     event_message_id=next_message_id,
                     channel_prompt=next_channel_prompt,
+                    suppress_platform_delivery=_suppress_platform_delivery,
                 )
                 return _preserve_queued_followup_history_offset(result, followup_result)
         finally:

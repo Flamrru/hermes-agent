@@ -8,15 +8,30 @@ import logging
 import os
 import sys
 import time
+import urllib.error
+import urllib.request
+import uuid
 from typing import Any
 
 logger = logging.getLogger("hermes.mcp_tools_serve")
 
-_AGENT_LOOP_ONLY_TOOLS = {"todo", "session_search", "delegate_task"}
+_AGENT_LOOP_ONLY_TOOLS = {"todo", "clarify", "delegate_task"}
 
 
-def _load_enabled_tool_names() -> set[str] | None:
-    raw = os.getenv("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS", "").strip()
+def _parent_tool_proxy_url() -> str:
+    return os.getenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_URL", "").strip()
+
+
+def _parent_tool_proxy_token() -> str:
+    return os.getenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TOKEN", "").strip()
+
+
+def _parent_tool_proxy_enabled() -> bool:
+    return bool(_parent_tool_proxy_url() and _parent_tool_proxy_token())
+
+
+def _load_json_string_list_env(name: str) -> list[str] | None:
+    raw = os.getenv(name, "").strip()
     if not raw:
         return None
     try:
@@ -25,14 +40,38 @@ def _load_enabled_tool_names() -> set[str] | None:
         return None
     if not isinstance(parsed, list):
         return None
-    return {str(name) for name in parsed if isinstance(name, str) and name}
+    return [str(item) for item in parsed if isinstance(item, str) and item]
+
+
+def _load_enabled_tool_names() -> set[str] | None:
+    parsed = _load_json_string_list_env("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS")
+    if parsed is None:
+        return None
+    return set(parsed)
+
+
+def _load_enabled_toolsets() -> list[str] | None:
+    return _load_json_string_list_env("HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLSETS")
+
+
+def _load_disabled_toolsets() -> list[str] | None:
+    return _load_json_string_list_env("HERMES_CLAUDE_CLI_MCP_DISABLED_TOOLSETS")
 
 
 def _mcp_tool_definitions() -> list[dict[str, Any]]:
     from model_tools import get_tool_definitions
 
     enabled_names = _load_enabled_tool_names()
-    tool_defs = get_tool_definitions(quiet_mode=True)
+    enabled_toolsets = _load_enabled_toolsets()
+    disabled_toolsets = _load_disabled_toolsets()
+    if enabled_toolsets is not None or disabled_toolsets is not None:
+        tool_defs = get_tool_definitions(
+            enabled_toolsets=enabled_toolsets,
+            disabled_toolsets=disabled_toolsets,
+            quiet_mode=True,
+        )
+    else:
+        tool_defs = get_tool_definitions(quiet_mode=True)
     result: list[dict[str, Any]] = []
     for tool_def in tool_defs:
         fn = tool_def.get("function") if isinstance(tool_def, dict) else None
@@ -41,7 +80,7 @@ def _mcp_tool_definitions() -> list[dict[str, Any]]:
         name = fn.get("name")
         if not isinstance(name, str) or not name:
             continue
-        if name in _AGENT_LOOP_ONLY_TOOLS:
+        if name in _AGENT_LOOP_ONLY_TOOLS and not _parent_tool_proxy_enabled():
             continue
         if enabled_names is not None and name not in enabled_names:
             continue
@@ -112,6 +151,78 @@ def _call_memory_tool(arguments: dict[str, Any]) -> str:
         old_text=arguments.get("old_text"),
         store=store,
     )
+
+
+def _call_session_search_tool(arguments: dict[str, Any]) -> str:
+    """Run Hermes' native session_search recall layer from the MCP bridge.
+
+    In the in-process provider path this tool is intercepted by the agent loop
+    so it can pass the current SessionDB and session id.  Claude CLI tool calls
+    arrive in this separate MCP server process, so mirror that interception
+    here instead of falling through to model_tools.handle_function_call().
+    """
+    from tools.session_search_tool import session_search
+
+    def _int_arg(name: str, default: int) -> int:
+        value = arguments.get(name, default)
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    return session_search(
+        query=str(arguments.get("query") or ""),
+        role_filter=arguments.get("role_filter"),
+        limit=_int_arg("limit", 3),
+        session_id=arguments.get("session_id"),
+        around_message_id=arguments.get("around_message_id"),
+        window=_int_arg("window", 5),
+        sort=arguments.get("sort"),
+        current_session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
+    )
+
+
+def _call_parent_tool_proxy(name: str, arguments: dict[str, Any]) -> str:
+    base_url = _parent_tool_proxy_url()
+    token = _parent_tool_proxy_token()
+    if not base_url or not token:
+        return json.dumps({"error": "Claude CLI parent tool proxy is not configured"}, ensure_ascii=False)
+    url = base_url.rstrip("/") + "/call"
+    payload = {
+        "name": name,
+        "arguments": arguments if isinstance(arguments, dict) else {},
+        "tool_call_id": f"claude_cli_mcp_{uuid.uuid4().hex}",
+    }
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        method="POST",
+    )
+    try:
+        timeout = float(os.getenv("HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY_TIMEOUT_SECONDS", "1800"))
+    except ValueError:
+        timeout = 1800.0
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+    except Exception as exc:
+        return json.dumps({"error": f"Parent tool proxy call failed: {exc}"}, ensure_ascii=False)
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return raw
+    if isinstance(parsed, dict) and parsed.get("ok") is True:
+        return _content_text(parsed.get("result"))
+    if isinstance(parsed, dict):
+        return json.dumps({"error": parsed.get("error") or "Parent tool proxy call failed"}, ensure_ascii=False)
+    return _content_text(parsed)
 
 
 def _emit_progress(event: str, name: str, arguments: dict[str, Any] | None = None, **extra: Any) -> None:
@@ -199,7 +310,8 @@ async def main() -> None:
                     text=json.dumps({"error": f"Tool '{name}' is not enabled"}),
                 )
             ]
-        if name in _AGENT_LOOP_ONLY_TOOLS:
+        use_parent_proxy = _parent_tool_proxy_enabled()
+        if name in _AGENT_LOOP_ONLY_TOOLS and not use_parent_proxy:
             return [
                 types.TextContent(
                     type="text",
@@ -208,13 +320,22 @@ async def main() -> None:
             ]
         from model_tools import handle_function_call
 
-        _emit_progress("tool.started", name, arguments)
-        clear_activity_progress = _install_tool_activity_progress(name, arguments)
+        enabled_toolsets = _load_enabled_toolsets()
+        disabled_toolsets = _load_disabled_toolsets()
+        if not use_parent_proxy:
+            _emit_progress("tool.started", name, arguments)
+            clear_activity_progress = _install_tool_activity_progress(name, arguments)
+        else:
+            clear_activity_progress = lambda: None
         start = time.time()
         is_error = False
         try:
-            if name == "memory":
+            if use_parent_proxy:
+                result = _call_parent_tool_proxy(name, arguments)
+            elif name == "memory":
                 result = _call_memory_tool(arguments)
+            elif name == "session_search":
+                result = _call_session_search_tool(arguments)
             else:
                 result = handle_function_call(
                     name,
@@ -223,19 +344,22 @@ async def main() -> None:
                     session_id=os.getenv("HERMES_CLAUDE_CLI_MCP_SESSION_ID") or None,
                     user_task=os.getenv("HERMES_CLAUDE_CLI_MCP_USER_TASK") or None,
                     enabled_tools=sorted(enabled) if enabled is not None else None,
+                    enabled_toolsets=enabled_toolsets,
+                    disabled_toolsets=disabled_toolsets,
                 )
         except Exception as exc:
             is_error = True
             result = {"error": f"Error executing tool '{name}': {exc}"}
         finally:
             clear_activity_progress()
-            _emit_progress(
-                "tool.completed",
-                name,
-                arguments,
-                duration=time.time() - start,
-                is_error=is_error,
-            )
+            if not use_parent_proxy:
+                _emit_progress(
+                    "tool.completed",
+                    name,
+                    arguments,
+                    duration=time.time() - start,
+                    is_error=is_error,
+                )
         return [types.TextContent(type="text", text=_content_text(result))]
 
     async with stdio_server() as streams:

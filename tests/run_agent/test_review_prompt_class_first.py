@@ -233,3 +233,23 @@ def test_memory_review_prompt_still_focused_on_user_facts():
     assert "skills_list" not in prompt
     assert "SURVEY" not in prompt
     assert "memory tool" in prompt
+
+
+def test_memory_review_prompt_consolidates_when_memory_is_full():
+    """A full memory store should trigger curation, not repeated failed adds."""
+    prompt = AIAgent._MEMORY_REVIEW_PROMPT
+    lower = prompt.lower()
+    assert "full" in lower or "char limit" in lower
+    assert "replace" in lower
+    assert "remove" in lower
+    assert "consolidate" in lower
+
+
+def test_combined_review_prompt_consolidates_when_memory_is_full():
+    """Combined memory+skill review must keep the same full-memory behavior."""
+    prompt = AIAgent._COMBINED_REVIEW_PROMPT
+    lower = prompt.lower()
+    assert "full" in lower or "char limit" in lower
+    assert "replace" in lower
+    assert "remove" in lower
+    assert "consolidate" in lower

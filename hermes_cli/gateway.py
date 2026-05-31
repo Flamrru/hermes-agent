@@ -90,6 +90,159 @@ class ProfileGatewayProcess:
     pid: int
 
 
+def _split_smoke_target_id(value: str) -> tuple[str, str | None]:
+    value = str(value or "").strip()
+    if ":" not in value:
+        return value, None
+    chat_id, thread_id = value.rsplit(":", 1)
+    return chat_id, thread_id or None
+
+
+def _default_smoke_chat_type(platform_name: str, chat_id: str, thread_id: str | None) -> str:
+    if platform_name == "telegram":
+        # Mirror Telegram adapter SessionSource shapes:
+        # - negative chat IDs are groups/supergroups/forums
+        # - positive IDs are private DMs, even when a DM-topic thread is present
+        if str(chat_id or "").startswith("-"):
+            return "forum" if thread_id else "group"
+        return "dm"
+    return "thread" if thread_id else "dm"
+
+
+def _resolve_smoke_destination(args) -> tuple[str, str, str | None, str]:
+    platform_name = (getattr(args, "platform", None) or "telegram").strip().lower()
+    target = (getattr(args, "target", None) or platform_name).strip()
+    target_ref = ""
+
+    if target:
+        if ":" in target:
+            maybe_platform, target_ref = target.split(":", 1)
+            if maybe_platform.strip():
+                platform_name = maybe_platform.strip().lower()
+        else:
+            try:
+                from gateway.config import Platform
+                Platform(target.strip().lower())
+                platform_name = target.strip().lower()
+            except Exception:
+                target_ref = target
+
+    chat_id = str(getattr(args, "chat_id", "") or "").strip()
+    thread_id = str(getattr(args, "thread_id", "") or "").strip() or None
+
+    if not chat_id and target_ref:
+        from gateway.channel_directory import resolve_channel_name
+
+        resolved = resolve_channel_name(platform_name, target_ref) or target_ref
+        chat_id, resolved_thread = _split_smoke_target_id(resolved)
+        thread_id = thread_id or resolved_thread
+
+    if not chat_id:
+        try:
+            from gateway.config import Platform, load_gateway_config
+
+            platform = Platform(platform_name)
+            home = load_gateway_config().get_home_channel(platform)
+            if home is not None:
+                chat_id = str(home.chat_id)
+                thread_id = thread_id or (str(home.thread_id) if home.thread_id else None)
+        except Exception:
+            pass
+
+    if not chat_id:
+        try:
+            from gateway.channel_directory import load_directory
+
+            channels = load_directory().get("platforms", {}).get(platform_name, [])
+            if channels:
+                chat_id, discovered_thread = _split_smoke_target_id(str(channels[0].get("id") or ""))
+                thread_id = thread_id or discovered_thread
+        except Exception:
+            pass
+
+    if not chat_id:
+        raise RuntimeError(
+            "Could not resolve smoke target. Pass --target telegram:FLA or --chat-id <id>."
+        )
+
+    chat_type = str(
+        getattr(args, "chat_type", "")
+        or _default_smoke_chat_type(platform_name, chat_id, thread_id)
+    ).strip()
+    return platform_name, chat_id, thread_id, chat_type
+
+
+def _gateway_smoke(args) -> None:
+    message = getattr(args, "message", None)
+    if message is None:
+        if sys.stdin.isatty():
+            print("gateway smoke: message is required", file=sys.stderr)
+            sys.exit(2)
+        message = sys.stdin.read()
+    message = str(message or "")
+    if not message.strip():
+        print("gateway smoke: message is empty", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        platform_name, chat_id, thread_id, chat_type = _resolve_smoke_destination(args)
+    except Exception as exc:
+        print(f"gateway smoke: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    user_id = str(getattr(args, "user_id", "") or "").strip()
+    if not user_id and platform_name == "telegram" and chat_id.isdigit():
+        user_id = chat_id
+
+    payload = {
+        "action": "turn",
+        "platform": platform_name,
+        "chat_id": chat_id,
+        "thread_id": thread_id,
+        "chat_type": chat_type,
+        "user_id": user_id or None,
+        "user_name": getattr(args, "user_name", None) or "Smoke",
+        "message": message,
+        "internal": bool(getattr(args, "internal", False)),
+        "deliver_response": bool(getattr(args, "deliver_response", False)),
+    }
+
+    timeout = float(getattr(args, "timeout", 1800.0) or 1800.0)
+    started = time.time()
+    try:
+        from gateway.smoke_control import send_smoke_request
+
+        result = asyncio.run(send_smoke_request(payload, timeout=timeout))
+    except Exception as exc:
+        print(f"gateway smoke: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        if not result.get("ok"):
+            detail = result.get("detail")
+            suffix = f": {detail}" if detail else ""
+            print(f"gateway smoke failed: {result.get('error', 'unknown_error')}{suffix}", file=sys.stderr)
+            sys.exit(1)
+
+        print("Gateway smoke completed")
+        print(f"  platform: {result.get('platform')}")
+        print(f"  chat_id: {result.get('chat_id')}")
+        if result.get("thread_id"):
+            print(f"  thread_id: {result.get('thread_id')}")
+        if result.get("session_id"):
+            print(f"  session_id: {result.get('session_id')}")
+        print(f"  elapsed: {result.get('elapsed_seconds', round(time.time() - started, 3))}s")
+        response = result.get("response")
+        if response:
+            print()
+            print(response)
+
+    if not result.get("ok"):
+        sys.exit(1)
+
+
 def _get_service_pids() -> set:
     """Return PIDs currently managed by systemd or launchd gateway services.
 
@@ -6549,6 +6702,10 @@ def _gateway_command_inner(args):
 
     if subcmd == "setup":
         gateway_setup()
+        return
+
+    if subcmd == "smoke":
+        _gateway_smoke(args)
         return
 
     # Service management commands

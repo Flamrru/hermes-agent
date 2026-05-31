@@ -313,6 +313,38 @@ def test_observed_group_context_replays_normally_without_telegram_prompt():
     assert agent_history == [{"role": "user", "content": "[Alice|111]\nside chatter"}]
 
 
+def test_claude_cli_shadow_tool_rows_are_not_replayed_to_agent():
+    from gateway.run import _build_gateway_agent_history
+
+    history = [
+        {"role": "user", "content": "run smoke"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "toolu_1", "function": {"name": "terminal", "arguments": "{}"}}],
+            "message_id": "claude-cli:sess:toolu_1:0:tool_call",
+            "observed": True,
+        },
+        {
+            "role": "tool",
+            "content": "CLI_SHADOW_NEEDLE OK",
+            "tool_name": "terminal",
+            "tool_call_id": "toolu_1",
+            "message_id": "claude-cli:sess:toolu_1:1:tool_result",
+            "observed": True,
+        },
+        {"role": "assistant", "content": "done"},
+    ]
+
+    agent_history, observed_context = _build_gateway_agent_history(history, channel_prompt=None)
+
+    assert observed_context is None
+    assert agent_history == [
+        {"role": "user", "content": "run smoke"},
+        {"role": "assistant", "content": "done"},
+    ]
+
+
 def test_observed_group_context_preserves_slash_command_text_for_dispatch():
     from gateway.platforms.base import MessageEvent, MessageType, Platform, SessionSource
 

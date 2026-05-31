@@ -213,6 +213,46 @@ def build_gateway_parser(
     # gateway setup
     gateway_subparsers.add_parser("setup", help="Configure messaging platforms")
 
+    # gateway smoke
+    gateway_smoke = gateway_subparsers.add_parser(
+        "smoke",
+        help="Run a local synthetic inbound gateway turn",
+        description=(
+            "Inject a local synthetic MessageEvent into the running gateway. "
+            "This exercises the real gateway/session/agent/tool pipeline but "
+            "does not test Telegram polling/getUpdates."
+        ),
+    )
+    gateway_smoke.add_argument("message", nargs="?", help="Message text. Reads stdin when omitted.")
+    gateway_smoke.add_argument(
+        "-t",
+        "--target",
+        default="telegram",
+        help="Target like telegram, telegram:FLA, telegram:<chat_id>, or telegram:<chat_id>:<thread_id>.",
+    )
+    gateway_smoke.add_argument("--platform", default=None, help="Platform name override (default: telegram).")
+    gateway_smoke.add_argument("--chat-id", default=None, help="Explicit platform chat id.")
+    gateway_smoke.add_argument("--thread-id", default=None, help="Explicit thread/topic id.")
+    gateway_smoke.add_argument(
+        "--chat-type",
+        default=None,
+        help="Session chat type override. Defaults mirror the platform: Telegram groups/forums use group/forum; DMs use dm.",
+    )
+    gateway_smoke.add_argument("--user-id", default=None, help="Synthetic sender user id.")
+    gateway_smoke.add_argument("--user-name", default="Smoke", help="Synthetic sender display name.")
+    gateway_smoke.add_argument(
+        "--internal",
+        action="store_true",
+        help="Bypass user authorization checks. Use only for diagnostics.",
+    )
+    gateway_smoke.add_argument(
+        "--deliver-response",
+        action="store_true",
+        help="Also send the final response through the live platform adapter.",
+    )
+    gateway_smoke.add_argument("--timeout", type=float, default=1800.0, help="Seconds to wait for the turn.")
+    gateway_smoke.add_argument("--json", action="store_true", help="Emit JSON result.")
+
     # gateway migrate-legacy
     gateway_migrate_legacy = gateway_subparsers.add_parser(
         "migrate-legacy",

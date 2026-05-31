@@ -2204,7 +2204,17 @@ def get_model_context_length(
                 save_context_length(model, base_url, ctx)
             return ctx
 
-    # 2. Active endpoint metadata for truly custom/unknown endpoints.
+    # 2. Active endpoint metadata for local endpoints. Local servers may be
+    # backed by user-loaded models whose context differs from our broad
+    # family defaults, so trust explicit endpoint metadata when available.
+    if base_url and is_local_endpoint(base_url):
+        context_length = _resolve_endpoint_context_length(model, base_url, api_key=api_key)
+        if context_length is not None:
+            if provider != "lmstudio":
+                save_context_length(model, base_url, context_length)
+            return context_length
+
+    # 2b. Active endpoint metadata for truly custom/unknown endpoints.
     # Known providers (Copilot, OpenAI, Anthropic, etc.) skip this — their
     # /models endpoint may report a provider-imposed limit (e.g. Copilot
     # returns 128k) instead of the model's full context (400k).  models.dev

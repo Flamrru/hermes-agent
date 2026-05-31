@@ -139,6 +139,11 @@ def _delete_delegate_children(conn, parent_ids: List[str]) -> List[str]:
 T = TypeVar("T")
 
 DEFAULT_DB_PATH = get_hermes_home() / "state.db"
+CLAUDE_CLI_SHADOW_PLATFORM_PREFIX = "claude-cli:"
+
+
+def _is_claude_cli_shadow_platform_message_id(value: Any) -> bool:
+    return isinstance(value, str) and value.startswith(CLAUDE_CLI_SHADOW_PLATFORM_PREFIX)
 
 SCHEMA_VERSION = 20
 
@@ -3873,6 +3878,17 @@ class SessionDB:
             now_ts = max(now_ts + 1e-6, message_timestamp + 1e-6)
         return inserted, tool_calls_total
 
+    def message_platform_id_exists(self, session_id: str, platform_message_id: str) -> bool:
+        """Return True when a session already has a row with this platform id."""
+        if not session_id or not platform_message_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM messages WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
+                (session_id, platform_message_id),
+            ).fetchone()
+        return row is not None
+
     def replace_messages(
         self,
         session_id: str,
@@ -4365,6 +4381,8 @@ class SessionDB:
 
         messages = []
         for row in rows:
+            if _is_claude_cli_shadow_platform_message_id(row["platform_message_id"]):
+                continue
             content = self._decode_content(row["content"])
             if row["role"] in {"user", "assistant"} and isinstance(content, str):
                 content = sanitize_context(content).strip()
