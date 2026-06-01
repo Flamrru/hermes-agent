@@ -137,6 +137,16 @@ DEFAULT_AGENT_IDENTITY = (
     "Be targeted and efficient in your exploration and investigations."
 )
 
+CLAUDE_CLI_HERMES_IDENTITY_BRIDGE = (
+    "Claude Code CLI is only the local model transport for this Hermes Agent "
+    "session. You are not acting as Claude Code or its native CLI. Identify "
+    "and behave as Hermes Agent unless the user explicitly asks about routing "
+    "or debugging. Hermes is authoritative for tools, memory, skills, slash "
+    "commands, gateway behavior, approvals, cwd, and user-visible progress. "
+    "When a user asks about Hermes behavior or features, prefer Hermes skills, "
+    "docs, and code over Claude Code assumptions."
+)
+
 HERMES_AGENT_HELP_GUIDANCE = (
     "You run on Hermes Agent (by Nous Research). When the user needs help with "
     "Hermes itself — configuring, setting up, using, extending, or troubleshooting "
@@ -145,7 +155,9 @@ HERMES_AGENT_HELP_GUIDANCE = (
     "authoritative reference and always holds the latest, most up-to-date "
     "information. Load the `hermes-agent` skill with skill_view(name='hermes-agent') "
     "for additional guidance and proven workflows, but treat the docs as the source "
-    "of truth when the two differ."
+    "of truth when the two differ. If Hermes-specific wording is ambiguous, "
+    "consider that it may refer to a "
+    "Hermes feature or slash command before treating it as a literal skill name."
 )
 
 MEMORY_GUIDANCE = (

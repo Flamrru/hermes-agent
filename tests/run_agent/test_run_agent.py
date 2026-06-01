@@ -24,7 +24,11 @@ import run_agent
 from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
 from agent.memory_manager import MemoryManager
-from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
+from agent.prompt_builder import (
+    CLAUDE_CLI_HERMES_IDENTITY_BRIDGE,
+    DEFAULT_AGENT_IDENTITY,
+    HERMES_AGENT_HELP_GUIDANCE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1230,6 +1234,18 @@ class TestBuildSystemPrompt:
     def test_always_has_identity(self, agent):
         prompt = agent._build_system_prompt()
         assert DEFAULT_AGENT_IDENTITY in prompt
+        assert CLAUDE_CLI_HERMES_IDENTITY_BRIDGE not in prompt
+
+    def test_claude_cli_system_prompt_reasserts_hermes_identity(self, agent):
+        agent.api_mode = "claude_cli"
+        prompt = agent._build_system_prompt()
+
+        assert DEFAULT_AGENT_IDENTITY in prompt
+        assert CLAUDE_CLI_HERMES_IDENTITY_BRIDGE in prompt
+        assert "only the local model transport" in prompt
+        assert "not acting as Claude Code" in prompt
+        assert HERMES_AGENT_HELP_GUIDANCE in prompt
+        assert "feature or slash command" in prompt
 
     def test_can_use_soul_identity_even_when_context_files_are_skipped(self):
         with (
