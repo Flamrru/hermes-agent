@@ -40,9 +40,12 @@ def finalize_turn(
     turn_id,
     user_message,
     original_user_message,
+    current_turn_user_idx,
     _should_review_memory,
     _turn_exit_reason,
     _pending_verification_response=None,
+    count_claude_cli_internal_tool_iterations=None,
+    mark_skill_review_cursor=None,
 ):
     """Run the post-loop finalization and return the turn ``result`` dict.
 
@@ -477,6 +480,29 @@ def finalize_turn(
     agent._stream_callback = None
 
     # Check skill trigger NOW — based on how many tool iterations THIS turn used.
+    # Claude CLI can execute several Hermes MCP tools inside one outer provider
+    # call, so account for those internal tool-call turns on warm cached agents.
+    if (callable(count_claude_cli_internal_tool_iterations)
+            and agent._skill_nudge_interval > 0
+            and "skill_manage" in agent.valid_tool_names):
+        _current_turn_messages = messages[current_turn_user_idx + 1:]
+        _cli_tool_iters, _cli_used_skill_manage = (
+            count_claude_cli_internal_tool_iterations(_current_turn_messages)
+        )
+        if _cli_used_skill_manage:
+            agent._iters_since_skill = 0
+        elif _cli_tool_iters > 1:
+            # The outer provider call was already counted before the API call.
+            agent._iters_since_skill += _cli_tool_iters - 1
+            logger.info(
+                "Skill review counter counted Claude CLI internal tools: "
+                "session_id=%s internal_tool_calls=%d counter=%d interval=%d",
+                getattr(agent, "session_id", "") or "",
+                _cli_tool_iters,
+                agent._iters_since_skill,
+                agent._skill_nudge_interval,
+            )
+
     _should_review_skills = False
     if (agent._skill_nudge_interval > 0
             and agent._iters_since_skill >= agent._skill_nudge_interval
@@ -496,12 +522,30 @@ def finalize_turn(
     # so it never competes with the user's task for model attention.
     if final_response and not interrupted and (_should_review_memory or _should_review_skills):
         try:
+            logger.info(
+                "Background review scheduled: session_id=%s "
+                "review_memory=%s review_skills=%s messages=%d "
+                "turns_since_memory=%s iters_since_skill=%s",
+                getattr(agent, "session_id", "") or "",
+                _should_review_memory,
+                _should_review_skills,
+                len(messages or []),
+                getattr(agent, "_turns_since_memory", None),
+                getattr(agent, "_iters_since_skill", None),
+            )
             agent._spawn_background_review(
                 messages_snapshot=list(messages),
                 review_memory=_should_review_memory,
                 review_skills=_should_review_skills,
             )
-        except Exception:
+            if _should_review_skills and callable(mark_skill_review_cursor):
+                mark_skill_review_cursor(agent)
+        except Exception as exc:
+            logger.warning(
+                "Background review scheduling failed: session_id=%s error=%s",
+                getattr(agent, "session_id", "") or "",
+                exc,
+            )
             pass  # Background review is best-effort
 
     # Note: Memory provider on_session_end() + shutdown_all() are NOT

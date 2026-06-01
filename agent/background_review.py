@@ -453,35 +453,12 @@ def summarize_background_review_actions(
                 }
 
     actions: List[str] = []
-    for msg in review_messages or []:
-        if not isinstance(msg, dict) or msg.get("role") != "tool":
-            continue
-        tcid = msg.get("tool_call_id")
-        if tcid and tcid in existing_tool_call_ids:
-            continue
-        if not tcid:
-            content_str = msg.get("content")
-            if isinstance(content_str, str) and content_str in existing_tool_contents:
-                continue
-        if tcid and all_tool_call_ids and tcid not in call_details:
-            continue
-        try:
-            data = json.loads(msg.get("content", "{}"))
-        except (json.JSONDecodeError, TypeError):
-            continue
-        # ``data`` may not be a dict — some memory/skill tool responses in
-        # older codepaths or wrapper MCP servers return a top-level JSON
-        # list (e.g. ``[{"success": true, ...}]``) or a scalar.  The original
-        # isinstance check below silently skips non-dict payloads, which
-        # is correct, but ``data.get("_change")`` further down can still
-        # hand back a list and break ``change.get("description", "")``.
-        # Defensively normalize everything through a dict-typed alias so
-        # the rest of the function can stay terse without per-call
-        # ``isinstance`` guards (#59437).
+
+    def _record_action_from_payload(data: Any, detail: Optional[Dict[str, Any]] = None) -> None:
         if not isinstance(data, dict) or not data.get("success"):
-            continue
+            return
         message = data.get("message", "")
-        detail = call_details.get(tcid) or {}
+        detail = detail or {}
         if not isinstance(detail, dict):
             detail = {}
         target = data.get("target", "") or detail.get("target", "")
@@ -491,20 +468,20 @@ def summarize_background_review_actions(
         if not verbose:
             if "created" in message_lower:
                 actions.append(message)
-                continue
+                return
             if "updated" in message_lower:
                 actions.append(message)
-                continue
+                return
             if is_skill and "patched" in message_lower:
                 actions.append(message)
-                continue
+                return
 
         if is_skill:
             label = "Skill"
         elif target:
             label = "Memory" if target == "memory" else "User profile" if target == "user" else target
         else:
-            continue
+            return
 
         if verbose:
             action = detail.get("action", "")
@@ -594,6 +571,83 @@ def summarize_background_review_actions(
             or "Entry added" in message
         ):
             actions.append(f"{label} updated")
+
+    for msg in review_messages or []:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "tool":
+            tcid = msg.get("tool_call_id")
+            if tcid and tcid in existing_tool_call_ids:
+                continue
+            if not tcid:
+                content_str = msg.get("content")
+                if isinstance(content_str, str) and content_str in existing_tool_contents:
+                    continue
+            if tcid and all_tool_call_ids and tcid not in call_details:
+                continue
+            try:
+                data = json.loads(msg.get("content", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            _record_action_from_payload(data, call_details.get(tcid, {}))
+            continue
+
+        # Claude CLI executes Hermes MCP tools inside its own session. Those
+        # tool results are attached to the assistant message as observed
+        # internal events rather than native role=tool messages, so include
+        # them in the self-improvement action summary.
+        events = msg.get("_claude_cli_internal_tool_events")
+        if not isinstance(events, list):
+            continue
+        internal_details: Dict[str, Dict[str, Any]] = {}
+        for event in events:
+            if not isinstance(event, dict) or event.get("kind") != "tool_call":
+                continue
+            tool_name = event.get("tool_name") or event.get("name") or ""
+            if tool_name not in notify_tools:
+                continue
+            tcid = event.get("tool_call_id") or event.get("id")
+            if not tcid:
+                continue
+            tool_input = event.get("input") or event.get("arguments") or {}
+            if isinstance(tool_input, str):
+                try:
+                    tool_input = json.loads(tool_input or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    tool_input = {}
+            if not isinstance(tool_input, dict):
+                tool_input = {}
+            internal_details[tcid] = {
+                "tool": tool_name,
+                "action": tool_input.get("action", "?"),
+                "target": tool_input.get("target", "memory"),
+                "content": tool_input.get("content", ""),
+                "old_text": tool_input.get("old_text", ""),
+                "operations": tool_input.get("operations") or [],
+                "name": tool_input.get("name", ""),
+                "old_string": tool_input.get("old_string", ""),
+                "new_string": tool_input.get("new_string", ""),
+            }
+        for event in events:
+            if not isinstance(event, dict) or event.get("kind") != "tool_result":
+                continue
+            tcid = event.get("tool_call_id")
+            if tcid and tcid in existing_tool_call_ids:
+                continue
+            tool_name = event.get("tool_name") or event.get("name") or internal_details.get(tcid, {}).get("tool", "")
+            if tool_name not in notify_tools and tcid not in internal_details:
+                continue
+            content = event.get("content")
+            if isinstance(content, str) and content in existing_tool_contents:
+                continue
+            try:
+                data = json.loads(content or "{}")
+            except (json.JSONDecodeError, TypeError):
+                continue
+            _record_action_from_payload(
+                data,
+                internal_details.get(tcid, {"tool": tool_name}),
+            )
     return actions
 
 
@@ -659,6 +713,14 @@ def _run_review_in_thread(
     review_agent = None
     review_messages: List[Dict] = []
     try:
+        logger.info(
+            "Background review started: session_id=%s parent_session_id=%s "
+            "gateway_session_key=%s messages=%d",
+            getattr(agent, "session_id", "") or "",
+            getattr(agent, "_parent_session_id", "") or "",
+            review_gateway_session_key or "",
+            len(messages_snapshot or []),
+        )
         # Silence stdout/stderr for THIS worker thread only.  A process-global
         # ``contextlib.redirect_stdout(devnull)`` here would also blank
         # ``sys.stdout``/``sys.stderr`` for every other thread — including a
@@ -912,6 +974,14 @@ def _run_review_in_thread(
 
         if actions:
             summary = " · ".join(dict.fromkeys(actions))
+            logger.info(
+                "Background review completed: session_id=%s "
+                "gateway_session_key=%s actions=%d summary=%s",
+                getattr(agent, "session_id", "") or "",
+                review_gateway_session_key or "",
+                len(actions),
+                summary,
+            )
             agent._safe_print(
                 f"  💾 Self-improvement review: {summary}"
             )
@@ -923,9 +993,23 @@ def _run_review_in_thread(
                     )
                 except Exception:
                     pass
+        else:
+            logger.info(
+                "Background review completed with no actions: session_id=%s "
+                "gateway_session_key=%s messages=%d",
+                getattr(agent, "session_id", "") or "",
+                review_gateway_session_key or "",
+                len(review_messages or []),
+            )
 
     except Exception as e:
-        logger.warning("Background memory/skill review failed: %s", e)
+        logger.warning(
+            "Background memory/skill review failed: session_id=%s "
+            "gateway_session_key=%s error=%s",
+            getattr(agent, "session_id", "") or "",
+            review_gateway_session_key or "",
+            e,
+        )
         agent._emit_auxiliary_failure("background review", e)
     finally:
         # Safety-net cleanup for the exception path.  Normal completion already

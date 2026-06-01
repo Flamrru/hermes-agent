@@ -1822,6 +1822,29 @@ def _resolve_review_model(cfg: Dict[str, Any]) -> tuple[str, str]:
     return b.provider, b.model
 
 
+def _configured_terminal_cwd(cfg: Dict[str, Any]) -> Optional[str]:
+    """Return the configured Hermes workspace cwd for curator review forks.
+
+    Gateway bridges ``terminal.cwd`` into ``TERMINAL_CWD`` before constructing
+    agents. Manual ``hermes curator run`` starts from the caller's shell cwd,
+    which may be the source checkout; Claude CLI auth/project state can differ
+    by cwd, so the curator must apply the same workspace rule explicitly.
+    """
+    terminal = cfg.get("terminal") if isinstance(cfg, dict) else None
+    if not isinstance(terminal, dict):
+        return None
+    raw = terminal.get("cwd")
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or text in {".", "auto", "cwd"}:
+        return None
+    try:
+        return str(Path(text).expanduser().resolve())
+    except Exception:
+        return text
+
+
 def _run_llm_review(prompt: str) -> Dict[str, Any]:
     """Spawn an AIAgent fork to run the curator review prompt.
 
@@ -1872,10 +1895,12 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
     _acp_command = None
     _acp_args = None
     _model_name = ""
+    _config_terminal_cwd = None
     try:
         from hermes_cli.config import load_config
         from hermes_cli.runtime_provider import resolve_runtime_provider
         _cfg = load_config()
+        _config_terminal_cwd = _configured_terminal_cwd(_cfg)
         _binding = _resolve_review_runtime(_cfg)
         _provider, _model_name = _binding.provider, _binding.model
         _rp = resolve_runtime_provider(
@@ -1905,6 +1930,8 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
     result_meta["provider"] = _resolved_provider or ""
 
     review_agent = None
+    _old_terminal_cwd = os.environ.get("TERMINAL_CWD")
+    _set_terminal_cwd = bool(_config_terminal_cwd)
     try:
         _agent_kwargs: Dict[str, Any] = {}
         if isinstance(_max_tokens, int):
@@ -1912,6 +1939,8 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         if isinstance(_acp_command, str) and _acp_command:
             _agent_kwargs["acp_command"] = _acp_command
             _agent_kwargs["acp_args"] = _acp_args or []
+        if _set_terminal_cwd:
+            os.environ["TERMINAL_CWD"] = str(_config_terminal_cwd)
         review_agent = AIAgent(
             model=_model_name,
             provider=_resolved_provider,
@@ -1983,6 +2012,11 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         result_meta["error"] = f"error: {e}"
         result_meta["summary"] = result_meta["error"]
     finally:
+        if _set_terminal_cwd:
+            if _old_terminal_cwd is None:
+                os.environ.pop("TERMINAL_CWD", None)
+            else:
+                os.environ["TERMINAL_CWD"] = _old_terminal_cwd
         if review_agent is not None:
             try:
                 review_agent.close()

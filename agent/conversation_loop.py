@@ -108,6 +108,147 @@ def _image_error_max_dimension(error: Exception) -> Optional[int]:
     return None
 
 
+_SKILL_REVIEW_CURSOR_META_PREFIX = "background_review.skill_cursor"
+
+
+def _skill_review_cursor_meta_key(session_id: str) -> str:
+    return f"{_SKILL_REVIEW_CURSOR_META_PREFIX}:{session_id}"
+
+
+def _tool_call_names_from_message(message: Dict[str, Any]) -> List[str]:
+    tool_calls = message.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return []
+    names: List[str] = []
+    for tool_call in tool_calls:
+        if not isinstance(tool_call, dict):
+            continue
+        fn = tool_call.get("function")
+        name = ""
+        if isinstance(fn, dict):
+            name = str(fn.get("name") or "").strip()
+        if not name:
+            name = str(tool_call.get("name") or "").strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _claude_cli_internal_tool_iteration_count(
+    messages: Optional[List[Dict[str, Any]]],
+) -> tuple[int, bool]:
+    """Count Claude CLI's internal Hermes MCP tool-call turns in messages."""
+    count = 0
+    used_skill_manage = False
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        events = message.get("_claude_cli_internal_tool_events")
+        if not isinstance(events, list):
+            continue
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            if event.get("kind") != "tool_call":
+                continue
+            tool_name = str(event.get("tool_name") or "").strip()
+            if not tool_name:
+                continue
+            if tool_name == "skill_manage":
+                used_skill_manage = True
+            count += 1
+    return count, used_skill_manage
+
+
+def _read_skill_review_cursor(session_db: Any, session_id: str) -> int:
+    get_meta = getattr(session_db, "get_meta", None)
+    if not callable(get_meta):
+        return 0
+    try:
+        raw = get_meta(_skill_review_cursor_meta_key(session_id))
+        return max(0, int(raw or 0))
+    except Exception:
+        return 0
+
+
+def _count_tool_iterations_since_skill_review(
+    *,
+    session_id: str,
+    session_db: Any,
+    conversation_history: Optional[List[Dict[str, Any]]] = None,
+) -> tuple[int, str]:
+    """Reconstruct the skill-review cadence for fresh gateway agents."""
+    if session_db is not None and session_id:
+        get_messages = getattr(session_db, "get_messages", None)
+        if callable(get_messages):
+            try:
+                cursor = _read_skill_review_cursor(session_db, session_id)
+                count = 0
+                db_messages = get_messages(session_id) or []
+                if db_messages:
+                    for message in db_messages:
+                        if not isinstance(message, dict):
+                            continue
+                        try:
+                            message_id = int(message.get("id") or 0)
+                        except Exception:
+                            message_id = 0
+                        if message_id <= cursor:
+                            continue
+                        if message.get("role") != "assistant":
+                            continue
+                        tool_names = _tool_call_names_from_message(message)
+                        if not tool_names:
+                            continue
+                        if "skill_manage" in tool_names:
+                            count = 0
+                        else:
+                            count += 1
+                    return count, "state_db"
+            except Exception:
+                logger.debug(
+                    "Skill review counter hydration from state.db failed",
+                    exc_info=True,
+                )
+
+    count = 0
+    for message in conversation_history or []:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        tool_names = _tool_call_names_from_message(message)
+        if not tool_names:
+            continue
+        if "skill_manage" in tool_names:
+            count = 0
+        else:
+            count += 1
+    return count, "history"
+
+
+def _mark_skill_review_cursor(agent: Any) -> None:
+    session_db = getattr(agent, "_session_db", None)
+    session_id = getattr(agent, "session_id", None) or ""
+    if not session_db or not session_id:
+        return
+    get_messages = getattr(session_db, "get_messages", None)
+    set_meta = getattr(session_db, "set_meta", None)
+    if not callable(get_messages) or not callable(set_meta):
+        return
+    try:
+        latest_id = 0
+        for message in get_messages(session_id) or []:
+            if not isinstance(message, dict):
+                continue
+            try:
+                latest_id = max(latest_id, int(message.get("id") or 0))
+            except Exception:
+                continue
+        if latest_id > 0:
+            set_meta(_skill_review_cursor_meta_key(session_id), str(latest_id))
+    except Exception:
+        logger.debug("Skill review cursor update failed", exc_info=True)
+
+
 def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str]:
     """Return a user-facing error when Ollama is loaded with too little context."""
     if not getattr(agent, "tools", None):
@@ -588,6 +729,7 @@ def run_conversation(
         summarize_user_message_for_log=_summarize_user_message_for_log,
         set_session_context=set_session_context,
         set_current_write_origin=set_current_write_origin,
+        count_tool_iterations_since_skill_review=_count_tool_iterations_since_skill_review,
         ra=_ra,
     )
     user_message = _ctx.user_message
@@ -5369,9 +5511,12 @@ def run_conversation(
         turn_id=turn_id,
         user_message=user_message,
         original_user_message=original_user_message,
+        current_turn_user_idx=current_turn_user_idx,
         _should_review_memory=_should_review_memory,
         _turn_exit_reason=_turn_exit_reason,
         _pending_verification_response=_pending_verification_response,
+        count_claude_cli_internal_tool_iterations=_claude_cli_internal_tool_iteration_count,
+        mark_skill_review_cursor=_mark_skill_review_cursor,
     )
 
 

@@ -9,6 +9,70 @@ The goal is:
 - Preserve token efficiency: no full-history replay, no base64 image prompts, task-scoped auxiliary sessions.
 - Never push this private patch to upstream Hermes.
 
+## Current State Snapshot
+
+Last curated update: 2026-06-01, branch `codex/claude-cli-provider`.
+
+Use this section first after compaction or when another agent takes over. Keep
+the detailed chronology below, but do not duplicate it here.
+
+- Private branch only. Push only to `private` (`Flamrru/hermes-agent-private`),
+  never to `origin` (`NousResearch/hermes-agent`).
+- Main Claude turns are routed through Claude CLI as a provider adapter:
+  Hermes system prompt via `--system-prompt`, Claude Code native tools disabled,
+  follow-ups through `--resume`, normal follow-ups with `delta_messages=1`.
+- Hermes still owns tool execution. Claude CLI sees Hermes tools through MCP,
+  and the parent-tool proxy routes actual execution back into the live
+  `AIAgent` so callbacks, approvals, guardrails, checkpoints, `todo`,
+  `clarify`, `delegate_task`, memory, and tool progress stay native Hermes.
+- Claude CLI stdout is consumed as `stream-json` live output. Visible assistant
+  text streams into Hermes/Gateway; raw reasoning is not exposed.
+- Claude CLI internal Hermes MCP tool calls/results are shadow-persisted into
+  `state.db` as observed `claude-cli:*` rows for audit/session_search, but are
+  not replayed into the next Claude CLI prompt because Claude CLI owns the
+  resume transcript.
+- Built-in Hermes memory is callable and writes to `~/.hermes/memories`.
+  Memory-full is expected bounded-memory behavior; failed adds return
+  `current_entries`, recovery guidance, and next actions so the model can
+  consolidate by replace/remove and retry instead of giving up.
+- Background self-improvement uses the native Hermes mechanisms; Claude CLI is
+  only the model transport. Live status as of 2026-06-01:
+  - Memory review is turn-based (`memory.nudge_interval`, currently 10). It is
+    a model review pass, not a guaranteed write. More than 10 user turns only
+    means a review should be scheduled; the review may correctly no-op if
+    nothing durable should change. Under Gateway restarts/cache misses the
+    memory counter is hydrated from persisted user turns so the cadence is not
+    lost. A no-op is valid only when it is logged as scheduled, started, and
+    completed. Memory-full recovery was live-proven by consolidating existing
+    entries and retrying the durable save.
+  - Skill review is tool-iteration-based (`skills.creation_nudge_interval`,
+    currently 15). Claude CLI/Gateway now counts internal Hermes MCP tool calls
+    on warm agents and hydrates this counter from `state.db` tool rows after
+    cache misses/restarts so it can actually reach the nudge. This was the real
+    parity gap: before this fix, frequent fresh Gateway agents could reset the
+    native in-memory skill counter before it reached the threshold. A live
+    Gateway turn proved scheduling, execution, and a `skill_manage` patch.
+  - Curator is separate weekly skill-library consolidation, not the 10-turn
+    memory review. It now forces the configured Hermes workspace CWD before
+    building the review agent. Gateway-context dry-run succeeded on 2026-06-01
+    with no mutations because only one agent-created umbrella skill was in
+    scope.
+- Remaining non-blockers are narrow and documented: direct manual
+  `hermes curator run` from this Codex/shell auth context can fail Claude CLI
+  auth with `Not logged in` because this shell cannot run `claude -p` logged-in;
+  that is not a Gateway/runtime parity blocker. One background-review
+  completion-summary line is unit-fixed but waits for the next real
+  action-producing review to be live-observed. Runtime Memory/Skill/Curator
+  behavior through Gateway is green in the current live matrix.
+- Latest live verification on 2026-06-01 restarted Gateway and ran a synthetic
+  Gateway-smoke matrix covering fresh/resume routing, Hermes tool execution,
+  memory recall, full-memory consolidation, skill patching, skill-review
+  triggering, and Gateway-context curator dry-runs. Detailed markers/results
+  stay in `docs/claude-cli-live-audit-findings.md`.
+- Detailed audit notes and transient validation results belong in
+  `docs/claude-cli-live-audit-findings.md` or the logs. Keep this snapshot
+  compact and append only durable architecture/state changes here.
+
 ## Remotes
 
 Expected remotes:
@@ -44,6 +108,8 @@ Most intentional patch surface should stay in these files:
 ```text
 agent/claude_cli_runtime.py
 agent/claude_cli_client.py
+agent/claude_cli_tool_proxy.py
+agent/chat_completion_helpers.py
 agent/auxiliary_client.py
 agent/title_generator.py
 run_agent.py
@@ -57,12 +123,14 @@ tests/agent/test_auxiliary_client.py
 tests/agent/test_title_generator.py
 tests/gateway/test_title_failure_callback.py
 tests/run_agent/test_background_review.py
+tests/run_agent/test_memory_nudge_counter_hydration.py
 tests/run_agent/test_run_agent.py
 tests/run_agent/test_provider_parity.py
 tests/run_agent/test_async_httpx_del_neuter.py
 tests/agent/test_context_compressor_summary_continuity.py
 tests/hermes_cli/test_kanban_core_functionality.py
 docs/claude-cli-openclaw-findings.md
+docs/claude-cli-live-audit-findings.md
 docs/claude-cli-update-runbook.md
 ```
 
@@ -179,6 +247,7 @@ venv/bin/python -m pytest -n0 \
   tests/gateway/test_reasoning_command.py \
   tests/run_agent/test_run_agent.py::test_aiagent_uses_claude_cli_client \
   tests/run_agent/test_run_agent.py::test_aiagent_claude_cli_runtime_uses_terminal_cwd \
+  tests/run_agent/test_memory_nudge_counter_hydration.py \
   tests/test_hermes_constants.py \
   tests/run_agent/test_background_review.py \
   tests/run_agent/test_provider_parity.py \

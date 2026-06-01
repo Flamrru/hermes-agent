@@ -133,6 +133,7 @@ def build_turn_context(
     set_session_context,
     set_current_write_origin,
     ra,
+    count_tool_iterations_since_skill_review=None,
 ) -> TurnContext:
     """Run the once-per-turn setup and return the loop's input context.
 
@@ -284,6 +285,32 @@ def build_turn_context(
             agent._user_turn_count = prior_user_turns
             if agent._memory_nudge_interval > 0 and agent._turns_since_memory == 0:
                 agent._turns_since_memory = prior_user_turns % agent._memory_nudge_interval
+
+    if (callable(count_tool_iterations_since_skill_review)
+            and getattr(agent, "_skill_nudge_interval", 0) > 0
+            and getattr(agent, "_iters_since_skill", 0) == 0
+            and "skill_manage" in (getattr(agent, "valid_tool_names", None) or set())):
+        prior_skill_iters, skill_hydration_source = (
+            count_tool_iterations_since_skill_review(
+                session_id=getattr(agent, "session_id", "") or "",
+                session_db=getattr(agent, "_session_db", None),
+                conversation_history=conversation_history,
+            )
+        )
+        if prior_skill_iters > 0:
+            agent._iters_since_skill = min(
+                prior_skill_iters,
+                agent._skill_nudge_interval,
+            )
+            logger.info(
+                "Skill review counter hydrated: session_id=%s "
+                "source=%s prior_tool_iterations=%d counter=%d interval=%d",
+                getattr(agent, "session_id", "") or "",
+                skill_hydration_source,
+                prior_skill_iters,
+                agent._iters_since_skill,
+                agent._skill_nudge_interval,
+            )
 
     # Track user turns for memory flush and periodic nudge logic.
     agent._user_turn_count += 1

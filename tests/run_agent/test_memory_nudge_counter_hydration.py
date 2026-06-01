@@ -15,6 +15,13 @@ This test pins the hydration behavior added at the top of run_conversation().
 
 from __future__ import annotations
 
+from agent.conversation_loop import (
+    _claude_cli_internal_tool_iteration_count,
+    _count_tool_iterations_since_skill_review,
+    _mark_skill_review_cursor,
+    _skill_review_cursor_meta_key,
+)
+
 
 def _make_minimal_agent():
     """Build the smallest object that can run the hydration block.
@@ -143,3 +150,143 @@ def test_production_code_contains_hydration_block():
         "agent._turns_since_memory = prior_user_turns % agent._memory_nudge_interval"
         in turn_src
     ), "Hydration modulo assignment missing from the turn subsystem"
+
+
+class FakeSessionDB:
+    def __init__(self, rows, meta=None):
+        self.rows = rows
+        self.meta = dict(meta or {})
+
+    def get_messages(self, session_id):
+        assert session_id == "session-1"
+        return list(self.rows)
+
+    def get_meta(self, key):
+        return self.meta.get(key)
+
+    def set_meta(self, key, value):
+        self.meta[key] = value
+
+
+def _assistant_tool_row(row_id, name, observed=True):
+    return {
+        "id": row_id,
+        "role": "assistant",
+        "content": "",
+        "observed": observed,
+        "tool_calls": [
+            {
+                "id": f"call-{row_id}",
+                "type": "function",
+                "function": {"name": name, "arguments": "{}"},
+            }
+        ],
+    }
+
+
+def test_skill_review_counter_counts_claude_cli_shadow_tool_rows():
+    db = FakeSessionDB(
+        [
+            {"id": 1, "role": "user", "content": "do work"},
+            _assistant_tool_row(2, "terminal"),
+            {"id": 3, "role": "tool", "tool_name": "terminal", "content": "ok"},
+            _assistant_tool_row(4, "read_file"),
+        ]
+    )
+
+    count, source = _count_tool_iterations_since_skill_review(
+        session_id="session-1",
+        session_db=db,
+        conversation_history=[],
+    )
+
+    assert source == "state_db"
+    assert count == 2
+
+
+def test_skill_review_counter_respects_durable_cursor():
+    db = FakeSessionDB(
+        [
+            _assistant_tool_row(2, "terminal"),
+            _assistant_tool_row(4, "read_file"),
+        ],
+        meta={_skill_review_cursor_meta_key("session-1"): "2"},
+    )
+
+    count, source = _count_tool_iterations_since_skill_review(
+        session_id="session-1",
+        session_db=db,
+        conversation_history=[],
+    )
+
+    assert source == "state_db"
+    assert count == 1
+
+
+def test_skill_review_counter_resets_after_foreground_skill_manage():
+    db = FakeSessionDB(
+        [
+            _assistant_tool_row(2, "terminal"),
+            _assistant_tool_row(4, "skill_manage"),
+            _assistant_tool_row(6, "read_file"),
+        ]
+    )
+
+    count, source = _count_tool_iterations_since_skill_review(
+        session_id="session-1",
+        session_db=db,
+        conversation_history=[],
+    )
+
+    assert source == "state_db"
+    assert count == 1
+
+
+def test_mark_skill_review_cursor_records_latest_message_id():
+    db = FakeSessionDB(
+        [
+            {"id": 1, "role": "user", "content": "q"},
+            _assistant_tool_row(7, "terminal"),
+        ]
+    )
+    agent = type("Agent", (), {"_session_db": db, "session_id": "session-1"})()
+
+    _mark_skill_review_cursor(agent)
+
+    assert db.meta[_skill_review_cursor_meta_key("session-1")] == "7"
+
+
+def test_claude_cli_internal_tool_iterations_are_counted_for_warm_agents():
+    count, used_skill_manage = _claude_cli_internal_tool_iteration_count(
+        [
+            {
+                "role": "assistant",
+                "content": "done",
+                "_claude_cli_internal_tool_events": [
+                    {"kind": "tool_call", "tool_name": "terminal"},
+                    {"kind": "tool_result", "tool_name": "terminal"},
+                    {"kind": "tool_call", "tool_name": "read_file"},
+                ],
+            }
+        ]
+    )
+
+    assert count == 2
+    assert used_skill_manage is False
+
+
+def test_claude_cli_internal_skill_manage_resets_skill_counter_signal():
+    count, used_skill_manage = _claude_cli_internal_tool_iteration_count(
+        [
+            {
+                "role": "assistant",
+                "_claude_cli_internal_tool_events": [
+                    {"kind": "tool_call", "tool_name": "terminal"},
+                    {"kind": "tool_call", "tool_name": "skill_manage"},
+                ],
+            }
+        ]
+    )
+
+    assert count == 2
+    assert used_skill_manage is True

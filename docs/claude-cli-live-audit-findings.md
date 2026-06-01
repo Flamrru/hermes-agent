@@ -275,3 +275,116 @@ Open findings to fix or decide:
      context.
    - `HERMES_CLAUDE_CLI_PARENT_TOOL_PROXY=0` disables the proxy and falls back
      to the older stateless MCP bridge.
+
+22. Background self-improvement observability was too weak.
+   - Prior audits could prove visible successful action summaries and failures,
+     but could not prove a review was scheduled, started, or completed with no
+     actions. That made "recursive learning did not run" and "it ran and found
+     nothing" look the same in logs.
+   - The conversation loop now logs `Background review scheduled` with memory
+     and skill trigger booleans before spawning the fork.
+   - The review worker now logs start, completion with actions, completion with
+     no actions, and failure, including the review gateway session key.
+   - This intentionally does not change memory/skill behavior; it only makes the
+     native Hermes self-improvement layer auditable under Claude CLI routing.
+
+23. Skill-review cadence could be lost across Gateway fresh-agent rebuilds.
+   - Native cached agents keep `_iters_since_skill` in memory. Gateway cache
+     misses, restarts, and config-signature rebuilds create a fresh `AIAgent`,
+     so the skill-review counter could reset to zero every turn.
+   - This explains the observed "more than enough chats happened, but no skill
+     curation fired" symptom: the native trigger was present, but the counter
+     state was not durable enough under Claude CLI/Gateway routing.
+   - This matters more under Claude CLI because Hermes tool calls are
+     shadow-persisted as observed `claude-cli:*` rows and intentionally excluded
+     from prompt replay. Counting only replay history misses those tool rows.
+   - The conversation loop now hydrates the skill-review counter from `state.db`
+     tool-call rows, with a durable per-session cursor written when a skill
+     review is scheduled. This keeps the native `skills.creation_nudge_interval`
+     trigger reachable without replaying shadow tool rows into Claude CLI.
+   - Follow-up fix: warm cached Claude CLI agents now also count internal Hermes
+     MCP tool-call events from the current turn before checking the skill
+     trigger. If `skill_manage` ran in the foreground, the counter resets just
+     like native Hermes.
+   - Live status 2026-06-01: GREEN for Gateway runtime. Logs showed a real
+     post-patch skill review scheduled and started; the review used
+     `skill_manage` and patched a local skill. The only follow-up bug was that
+     the completion summary initially missed Claude CLI internal tool results;
+     item 25 covers that fix.
+
+24. Direct Memory-full recovery was too easy for the model to abandon.
+   - Live E2E showed the memory tool correctly rejected an over-limit add and
+     returned `current_entries`, but the foreground model chose "keep it
+     session-local" instead of consolidating existing entries and retrying.
+   - The memory tool schema and over-limit response now make the recovery path
+     explicit: use `current_entries`, replace long/overlapping entries or
+     remove obsolete task-state entries, then retry the add only if the fact is
+     durable.
+   - Background memory/combined review prompts carry the same recovery rule.
+   - Live status 2026-06-01: GREEN for Gateway runtime. A natural durable
+     preference turn hit the full-memory path, consolidated existing entries,
+     retried, and wrote the shorter durable memory entry.
+
+25. Background review action summaries missed Claude CLI internal tool results.
+   - Live skill review did patch a skill, but the parent log said
+     `completed with no actions` because Claude CLI internal MCP tool results
+     are attached as `_claude_cli_internal_tool_events`, not as native
+     `role=tool` messages.
+   - `summarize_background_review_actions` now scans those internal tool-result
+     events and recognizes `patched` skill-manager messages, so future review
+     completions can report actual memory/skill actions.
+   - Unit status: covered by a focused background-review test. Live status is
+     YELLOW only for the summary line until the next real action-producing
+     background review runs after this fix.
+
+26. Curator auth depended on process context.
+   - Direct `hermes curator run --sync --dry-run` from the Codex/shell process
+     still fails Claude CLI auth with `Not logged in`.
+   - Isolated reproduction: `cd /Users/dio/clawd && claude -p ...` from this
+     Codex shell also returns `Not logged in`, so the failure is below Hermes
+     and specific to this process/auth context.
+   - The curator now applies configured `terminal.cwd` before constructing its
+     review agent, matching Gateway's workspace rule.
+   - Gateway-context dry-run on 2026-06-01 succeeded and produced
+     `/Users/dio/.hermes/logs/curator/20260601-090055/REPORT.md`. It made no
+     mutations because only one agent-created umbrella skill was eligible.
+   - Status: GREEN for Gateway/LaunchAgent runtime. Direct manual shell runs
+     from this Codex context are an operational auth limitation, not a Hermes
+     runtime parity blocker.
+
+27. Live parity matrix after Memory/Skill/Curator fixes.
+   - Gateway was restarted on 2026-06-01 and synthetic Gateway-smoke turns were
+     injected through the running Gateway process, not through direct local
+     agent calls.
+   - Fresh/tool test `E2E_PARITY_01_FRESH_TOOLS`: new Telegram-shaped session,
+     `mode=fresh`, `cwd=/Users/dio/clawd`, Hermes `write_file` and
+     `search_files` completed.
+   - Resume/context test `E2E_PARITY_02_RESUME_CONTEXT`: same session,
+     `mode=resume`, `delta_messages=1`, `context_changed=False`, Hermes tools
+     completed.
+   - Memory recall test `E2E_PARITY_03_MEMORY_RECALL`: fresh chat recalled
+     `Ampel-Audit → Findings → Evidenz → Tests → Fazit` from Hermes memory.
+   - Memory-full recovery test `E2E_PARITY_04_MEMORY_RECOVERY`: fresh chat hit
+     the full-memory path, saw add/replace failures, then completed a memory
+     write by consolidating `Ampel-Audit` and `Kantencheck` into one compact
+     USER entry.
+   - Skill cadence tests `E2E_PARITY_05_SKILL_LOOP` and
+     `E2E_PARITY_06_SKILL_TRIGGER`: warm Claude CLI internal tool calls counted
+     up to `counter=15`; background review scheduled and started with
+     `review_skills=True`. It correctly rejected synthetic E2E marker content
+     as a non-durable session artifact and made no skill change.
+   - Skill write test `E2E_PARITY_07_SKILL_CORRECTION`: a real durable user
+     correction patched `~/.hermes/skills/devops/hermes-claude-cli-health/SKILL.md`
+     through Hermes `skill_manage`.
+   - Curator tests `E2E_PARITY_08_CURATOR_GATEWAY` and
+     `E2E_PARITY_09_CURATOR_GATEWAY_SAFE`: Gateway-context dry-runs exited 0
+     and produced reports, latest
+     `/Users/dio/.hermes/logs/curator/20260601-091931/`.
+   - A transient `Not logged in` report at
+     `/Users/dio/.hermes/logs/curator/20260601-091615/` was caused by the test
+     harness using shell backticks inside a double-quoted smoke prompt, which
+     executed `hermes curator run --sync --dry-run` in the Codex/shell context
+     before the Gateway smoke was injected. The safe no-backtick Gateway smoke
+     immediately afterward passed.
+   - Memory post-recovery recall `E2E_PARITY_10_KANTENCHECK_RECALL`: fresh chat
+     recalled `Kantencheck → Risiko → Evidenz → nächster Fix`.

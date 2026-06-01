@@ -7,6 +7,7 @@ tests run fully offline and the curator module doesn't need real credentials.
 from __future__ import annotations
 
 import importlib
+import os
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1210,6 +1211,64 @@ def test_review_model_handles_missing_sections(curator_env):
     # Completely empty config → ("auto", "") — resolve_runtime_provider
     # handles the auto-detection chain from there.
     assert curator._resolve_review_model({}) == ("auto", "")
+
+
+def test_curator_review_uses_configured_terminal_cwd(curator_env, monkeypatch, tmp_path):
+    """Manual curator runs must mimic Gateway's terminal.cwd bridge."""
+    curator = importlib.reload(curator_env["curator"])
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    captured = {}
+
+    cfg = {
+        "model": {
+            "provider": "anthropic",
+            "default": "claude-opus-4-8",
+            "runtime": "claude-cli",
+        },
+        "terminal": {"cwd": str(workspace)},
+    }
+
+    import hermes_cli.config as config_mod
+    import hermes_cli.runtime_provider as runtime_provider
+    import run_agent as run_agent_module
+
+    monkeypatch.delenv("TERMINAL_CWD", raising=False)
+    monkeypatch.delenv("MESSAGING_CWD", raising=False)
+    monkeypatch.setattr(config_mod, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        runtime_provider,
+        "resolve_runtime_provider",
+        lambda **_kw: {
+            "provider": "anthropic",
+            "model": "claude-opus-4-8",
+            "api_mode": "claude_cli",
+            "api_key": "claude-cli",
+            "base_url": "",
+        },
+    )
+
+    class FakeAIAgent:
+        def __init__(self, **kwargs):
+            captured["init_kwargs"] = kwargs
+            self._session_messages = []
+
+        def run_conversation(self, user_message):
+            captured["terminal_cwd_during_run"] = os.environ.get("TERMINAL_CWD")
+            captured["prompt"] = user_message
+            return {"final_response": "curator ok"}
+
+        def close(self):
+            captured["closed"] = True
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeAIAgent)
+
+    result = curator._run_llm_review("review skills")
+
+    assert result["summary"] == "curator ok"
+    assert captured["terminal_cwd_during_run"] == str(workspace.resolve())
+    assert os.environ.get("TERMINAL_CWD") is None
+    assert captured["init_kwargs"]["api_mode"] == "claude_cli"
 
 
 def test_curator_slot_is_canonical_aux_task():

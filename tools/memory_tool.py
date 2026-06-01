@@ -377,6 +377,14 @@ class MemoryStore:
                     ),
                     "current_entries": entries,
                     "usage": f"{current:,}/{limit:,}",
+                    "next_actions": ["replace", "remove", "retry_add"],
+                    "recovery": (
+                        "If the new fact is durable, do not stop after this "
+                        "failed add. Use current_entries to consolidate: "
+                        "replace long, overlapping, or obsolete entries with "
+                        "shorter wording, or remove stale task-state entries, "
+                        "then retry the add only if it is still worth saving."
+                    ),
                 })
 
             entries.append(content)
@@ -1078,7 +1086,9 @@ MEMORY_SCHEMA = {
         "Priority: user preferences & corrections > environment facts > procedures. The best "
         "memory stops the user repeating themselves.\n\n"
         "IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that "
-        "removes or shortens enough stale entries and adds the new one together.\n\n"
+        "removes or shortens enough stale/overlapping entries and adds the new one together. "
+        "Do not give up on a genuinely durable fact just because a lone add overflowed, but "
+        "skip it when it belongs in session_search or a skill instead of persistent memory.\n\n"
         "TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your "
         "notes (environment, conventions, tool quirks, lessons).\n\n"
         "SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, "
@@ -1146,7 +1156,3 @@ registry.register(
     check_fn=check_memory_requirements,
     emoji="🧠",
 )
-
-
-
-

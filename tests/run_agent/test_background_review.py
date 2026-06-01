@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import run_agent as run_agent_module
 from run_agent import AIAgent
 
@@ -193,6 +195,79 @@ def test_background_review_summarizer_receives_captured_messages_after_close(mon
     assert captured["review_messages"] == [review_tool_message]
     assert captured["prior_snapshot"] == messages_snapshot
     assert captured["notification_mode"] == "on"
+
+
+def test_background_review_summarizes_claude_cli_internal_tool_results():
+    """Claude CLI review forks attach tool results as internal events."""
+    import json
+    from agent.background_review import summarize_background_review_actions
+
+    review_messages = [
+        {
+            "role": "assistant",
+            "content": "Updated the skill.",
+            "_claude_cli_internal_tool_events": [
+                {
+                    "kind": "tool_call",
+                    "tool_call_id": "toolu_1",
+                    "tool_name": "skill_manage",
+                },
+                {
+                    "kind": "tool_result",
+                    "tool_call_id": "toolu_1",
+                    "tool_name": "skill_manage",
+                    "content": json.dumps(
+                        {
+                            "success": True,
+                            "message": (
+                                "Patched SKILL.md in skill "
+                                "'hermes-claude-cli-health' (1 replacement)."
+                            ),
+                        }
+                    ),
+                },
+            ],
+        }
+    ]
+
+    actions = summarize_background_review_actions(review_messages, [])
+
+    assert actions == [
+        "Patched SKILL.md in skill 'hermes-claude-cli-health' (1 replacement)."
+    ]
+
+
+def test_background_review_logs_start_and_no_action(monkeypatch, caplog):
+    """A no-op review still needs an audit trail in logs."""
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+
+    with caplog.at_level(logging.INFO, logger="agent.background_review"):
+        AIAgent._spawn_background_review(
+            agent,
+            messages_snapshot=[{"role": "user", "content": "hi"}],
+            review_memory=True,
+        )
+
+    assert "Background review started" in caplog.text
+    assert "Background review completed with no actions" in caplog.text
+    assert "gateway_session_key=agent:main:telegram:dm:123:background_review:memory" in caplog.text
 
 
 def test_background_review_uses_task_scoped_gateway_session_key(monkeypatch):
