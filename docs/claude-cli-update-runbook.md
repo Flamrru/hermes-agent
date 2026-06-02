@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-01, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-02, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -870,3 +870,55 @@ private/codex/claude-cli-provider...HEAD: old private history behind by 21, new 
 
 Because this was a rebase over the private patch stack, updating `private`
 requires `git push --force-with-lease private codex/claude-cli-provider`.
+
+## 2026-06-02 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`c6501c0f4` (`Merge pull request #37310 from
+NousResearch/desktop/consolidate-skills-tools-pane`). The private patch stack
+landed at `9cd704946` before this documentation-only record.
+
+Safety anchor created before rebasing and pushed to `private`:
+
+```text
+backup/claude-cli-provider-before-update-20260602-130000
+```
+
+Conflicts resolved:
+
+- `hermes_cli/models.py`: kept the newer upstream provider catalog wording and
+  preserved `claude-cli` as a first-class provider. Also kept the current
+  `claude-opus-4-8` model in the Claude CLI fallback list so Opus 4.8 can be
+  selected through the CLI route.
+- `hermes_cli/setup.py`: kept upstream's simplified setup flow and did not
+  reintroduce the older same-provider rotation / vision wizard prompts. The
+  Claude CLI route is preserved by provider/runtime config, not by those old
+  setup prompts. Also kept `claude-opus-4-8` in the setup fallback list.
+- `hermes_cli/gateway.py`: kept upstream gateway lifecycle changes and
+  preserved the private `hermes gateway smoke` helpers used for local Gateway
+  turn testing without manual Telegram input.
+
+Post-rebase invariants checked:
+
+- Branch is based directly on current `origin/main` (`origin/main...HEAD` was
+  `0 behind, 26 ahead` before this documentation-only record).
+- Working tree was clean before the documentation record.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+- Private remote was updated only via:
+  `git push --force-with-lease private codex/claude-cli-provider`.
+
+Validation run:
+
+```text
+py_compile touched runtime/gateway/model/setup files: passed
+runbook Claude CLI/Gateway/MCP/Background/Provider matrix: 451 passed
+supplemental Claude CLI/runtime-provider/model/gateway tests: 406 passed, 1 warning
+```
+
+Known note: one manual supplemental test command in this update session first
+referenced the old `tests/agent/test_claude_cli_client.py` name. After rebase,
+the current coverage lives in `tests/agent/test_claude_cli_runtime.py`,
+`tests/agent/test_claude_cli_stale_watchdog.py`,
+`tests/agent/test_claude_cli_tool_proxy.py`, and
+`tests/hermes_cli/test_claude_cli_runtime_provider.py`.
