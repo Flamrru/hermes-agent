@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 from tools.file_operations import (
     _is_write_denied,
+    _write_denied_message,
     ReadResult,
     WriteResult,
     PatchResult,
@@ -114,6 +115,16 @@ class TestIsWriteDenied:
     def test_standard_paths_allowed(self, path):
         """Unrelated paths must still be allowed."""
         assert _is_write_denied(path) is False
+
+    def test_claude_project_denied_message_points_to_hermes_memory(self):
+        path = "/Users/dio/.claude/projects/-Users-dio-Clawd/memory/MEMORY.md"
+        message = _write_denied_message(path)
+
+        assert "protected system/credential file" in message
+        assert "Claude Code runtime/project state" in message
+        assert "not Hermes memory" in message
+        assert "Do not retry this path" in message
+        assert "Hermes memory tool" in message
 
     @pytest.mark.parametrize("name", [".anthropic_oauth.json"])
     def test_oauth_protected_in_profile_mode(self, tmp_path, monkeypatch, name):

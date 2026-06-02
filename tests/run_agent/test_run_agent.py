@@ -1244,6 +1244,8 @@ class TestBuildSystemPrompt:
         assert CLAUDE_CLI_HERMES_IDENTITY_BRIDGE in prompt
         assert "only the local model transport" in prompt
         assert "not acting as Claude Code" in prompt
+        assert "not Hermes memory" in prompt
+        assert "~/.claude/projects" in prompt
         assert HERMES_AGENT_HELP_GUIDANCE in prompt
         assert "feature or slash command" in prompt
 
@@ -1276,6 +1278,9 @@ class TestBuildSystemPrompt:
 
         prompt = agent_with_memory_tool._build_system_prompt()
         assert MEMORY_GUIDANCE in prompt
+        assert "~/.claude/projects/.../memory" in prompt
+        assert "do not retry that path" in prompt
+        assert "normal workspace/project document" in prompt
 
     def test_no_memory_guidance_without_tool(self, agent):
         from agent.prompt_builder import MEMORY_GUIDANCE

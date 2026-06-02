@@ -148,6 +148,20 @@ def _is_write_denied(path: str) -> bool:
     return _shared_is_write_denied(path)
 
 
+def _write_denied_message(path: str, action: str = "Write") -> str:
+    """Return a write-deny error, with extra guidance for Claude Code state."""
+    message = f"{action} denied: '{path}' is a protected system/credential file."
+    normalized = os.path.expanduser(path).replace("\\", "/").lower()
+    if "/.claude/projects/" in normalized:
+        return (
+            message
+            + " This is Claude Code runtime/project state, not Hermes memory. "
+            "Do not retry this path. For durable facts use the Hermes memory tool; "
+            "for project notes write a normal workspace file instead."
+        )
+    return message
+
+
 # =============================================================================
 # Result Data Classes
 # =============================================================================
@@ -1383,7 +1397,7 @@ class ShellFileOperations(FileOperations):
 
         # Block writes to sensitive paths
         if _is_write_denied(path):
-            return WriteResult(error=f"Write denied: '{path}' is a protected system/credential file.")
+            return WriteResult(error=_write_denied_message(path))
 
         # ── Fail-closed pre-write syntax gate ───────────────────────────
         # Validate the CANDIDATE content BEFORE any bytes touch disk —
@@ -1566,7 +1580,7 @@ class ShellFileOperations(FileOperations):
 
         # Block writes to sensitive paths
         if _is_write_denied(path):
-            return PatchResult(error=f"Write denied: '{path}' is a protected system/credential file.")
+            return PatchResult(error=_write_denied_message(path))
 
         # Read current content
         read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
