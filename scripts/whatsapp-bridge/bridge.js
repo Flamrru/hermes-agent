@@ -133,7 +133,19 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// Normalize a recipient into a valid WhatsApp JID. Inbound chatIds already
+// carry a domain (@s.whatsapp.net / @g.us / @lid) and pass through untouched.
+// An agent-initiated send to a bare phone number (e.g. "41783007865") would
+// otherwise crash Baileys' jidDecode(), so coerce it to "<digits>@s.whatsapp.net".
+function toJid(chatId) {
+  const id = String(chatId || '');
+  if (id.includes('@')) return id;
+  const digits = id.replace(/[^0-9]/g, '');
+  return digits ? `${digits}@s.whatsapp.net` : id;
+}
+
 function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  const jid = toJid(chatId);
   let timer;
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(
@@ -142,7 +154,7 @@ function sendWithTimeout(chatId, payload, options = {}, timeoutMs = SEND_TIMEOUT
     );
   });
   return enqueueSend(() =>
-    Promise.race([sock.sendMessage(chatId, payload, options), timeoutPromise])
+    Promise.race([sock.sendMessage(jid, payload, options), timeoutPromise])
       .finally(() => clearTimeout(timer))
   );
 }

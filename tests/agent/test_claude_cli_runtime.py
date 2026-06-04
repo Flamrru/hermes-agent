@@ -14,6 +14,7 @@ from agent.claude_cli_runtime import (
     _RUNTIME_CONTRACT_VERSION,
     ClaudeCliRuntime,
     build_claude_cli_subprocess_env,
+    _resolve_max_turns_arg,
 )
 
 
@@ -98,6 +99,33 @@ def test_runtime_omits_mcp_for_toolless_calls(tmp_path, monkeypatch):
     assert "--allowedTools" not in cmd
     assert cmd[cmd.index("--tools") + 1] == ""
     assert "--disable-slash-commands" in cmd
+
+
+def test_runtime_max_turns_follows_hermes_iteration_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_MAX_ITERATIONS", "90")
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MAX_TURNS", "20")
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use tools for a long task"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+        )
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--max-turns") + 1] == "90"
+    assert _resolve_max_turns_arg() == "90"
 
 
 def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):

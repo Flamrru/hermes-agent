@@ -154,6 +154,9 @@ Claude CLI session behavior:
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
 - `/reasoning <level>` must map to Claude CLI's `--effort` flag and must not be
   written into the prompt text.
+- Claude CLI `--max-turns` must follow Hermes' own turn budget
+  (`agent.max_turns` propagated as `HERMES_MAX_ITERATIONS`), not a separate
+  hard-coded Claude CLI cap.
 - Claude CLI must run from Hermes' active workspace cwd, not the agent repo cwd.
   `run_agent.py` resolves this from `TERMINAL_CWD` / `MESSAGING_CWD` and passes
   that cwd into both the main `ClaudeCliRuntime` and the `ClaudeCLIClient`

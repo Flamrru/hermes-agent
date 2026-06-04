@@ -229,6 +229,27 @@ def _timeout_seconds(timeout: Any) -> float:
     return max(numeric) if numeric else _DEFAULT_TIMEOUT_SECONDS
 
 
+def _resolve_max_turns_arg() -> str:
+    """Resolve Claude CLI's inner turn cap from Hermes' own turn budget."""
+    raw = str(os.getenv("HERMES_MAX_ITERATIONS", "") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            logger.warning(
+                "Ignoring invalid HERMES_MAX_ITERATIONS for Claude CLI max-turns: %r",
+                raw,
+            )
+        else:
+            if value > 0:
+                return str(value)
+            logger.warning(
+                "Ignoring non-positive HERMES_MAX_ITERATIONS for Claude CLI max-turns: %r",
+                raw,
+            )
+    return "90"
+
+
 def _image_suffix_for_mime(mime: str) -> str:
     return {
         "image/png": ".png",
@@ -1390,7 +1411,7 @@ class ClaudeCliRuntime:
             command = self._ensure_flag(command, "--strict-mcp-config")
             command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
         if not self._has_flag(command, "--max-turns"):
-            command.extend(["--max-turns", os.getenv("HERMES_CLAUDE_CLI_MAX_TURNS", "20")])
+            command.extend(["--max-turns", _resolve_max_turns_arg()])
         if system_text:
             command = self._ensure_flag_value(command, "--system-prompt", system_text)
         if resume_session_id:
