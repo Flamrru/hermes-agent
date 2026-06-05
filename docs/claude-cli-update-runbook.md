@@ -398,6 +398,12 @@ Use `--internal` for diagnostics when Codex does not have a real platform
 sender identity to pass; this bypasses user authorization only, not the
 gateway/session/agent/tool pipeline.
 
+For Codex-run routine smokes, prefer a synthetic positive DM target such as
+`telegram:990104346` with `--internal` and without `--deliver-response`. Do not
+use the user's business group/thread as the default automated test sink. For
+true Telegram delivery tests, ask the user for a dedicated test chat/thread and
+use its explicit `chat_id[:thread_id]`.
+
 For a true Telegram delivery smoke that Codex can trigger without manually
 typing into Telegram, use a real chat/thread target and `--deliver-response`.
 This exercises Gateway routing, Claude CLI, Hermes MCP tools, and Telegram send:
