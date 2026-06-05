@@ -595,3 +595,13 @@ Open findings to fix or decide:
      Restarting `com.hermes.dashboard` loaded the current method table; a live
      WebSocket RPC to `image.upload` then returned `uploaded=True` and wrote the
      file under `/Users/dio/.hermes/images`.
+   - Clipboard duplicate follow-up:
+     macOS/Electron can expose one pasted clipboard image through both
+     `DataTransfer.items` and `DataTransfer.files`, and can also dispatch a
+     near-duplicate paste event. The Desktop composer now prefers clipboard
+     items over files and guards recent identical image bytes before upload.
+     The MacBook `/Applications/Hermes.app` was rebuilt/redeployed from commit
+     `ee4fe5b3d` with install-stamp `dirty=false`; the follow-up smoke showed
+     one pasted image arriving as `cli_images=1`, `mode=resume`,
+     `delta_messages=1`, and a small prompt, with tools still routed through
+     Hermes MCP.
