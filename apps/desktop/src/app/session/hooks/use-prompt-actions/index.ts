@@ -32,6 +32,7 @@ import type {
   HandoffRequestResponse,
   HandoffStateResponse,
   ImageAttachResponse,
+  ImageUploadResponse,
   SessionSteerResponse
 } from '../../../types'
 
@@ -39,11 +40,15 @@ import { useSlashCommand } from './slash'
 import { useSubmitPrompt } from './submit'
 import {
   appendText,
+  base64FromDataUrl,
   blobToDataUrl,
   delay,
   friendlyRemoteAttachError,
   type GatewayRequest,
+  imageExtensionFromPath,
+  imageFilenameFromPath,
   inlineErrorMessage,
+  isImageNotFoundError,
   isSessionBusyError,
   isSessionNotFoundError,
   readFileDataUrlForAttach,
@@ -82,9 +87,16 @@ export async function uploadComposerAttachment(
       let payload: Awaited<ReturnType<typeof readImageForRemoteAttach>>
 
       try {
-        payload = await readImageForRemoteAttach(path)
+        payload = path ? await readImageForRemoteAttach(path) : null
       } catch (err) {
         throw friendlyRemoteAttachError(err, label)
+      }
+
+      if (!payload && attachment.previewUrl?.startsWith('data:image/')) {
+        payload = {
+          contentBase64: base64FromDataUrl(attachment.previewUrl),
+          filename: imageFilenameFromPath(path || label)
+        }
       }
 
       if (!payload) {
@@ -97,10 +109,44 @@ export async function uploadComposerAttachment(
         filename: payload.filename
       })
     } else {
-      result = await requestGateway<ImageAttachResponse>('image.attach', {
-        path,
-        session_id: sessionId
-      })
+      try {
+        result = await requestGateway<ImageAttachResponse>('image.attach', {
+          path,
+          session_id: sessionId
+        })
+      } catch (err) {
+        if (!isImageNotFoundError(err)) {
+          throw err
+        }
+
+        let dataUrl = attachment.previewUrl?.startsWith('data:image/') ? attachment.previewUrl : ''
+
+        if (!dataUrl && path && window.hermesDesktop?.readFileDataUrl) {
+          try {
+            dataUrl = await window.hermesDesktop.readFileDataUrl(path)
+          } catch {
+            throw err
+          }
+        }
+
+        if (!dataUrl) {
+          throw err
+        }
+
+        const uploaded = await requestGateway<ImageUploadResponse>('image.upload', {
+          data_url: dataUrl,
+          ext: imageExtensionFromPath(path || label)
+        })
+
+        if (!uploaded.path) {
+          throw err
+        }
+
+        result = await requestGateway<ImageAttachResponse>('image.attach', {
+          path: uploaded.path,
+          session_id: sessionId
+        })
+      }
     }
 
     if (!result.attached) {

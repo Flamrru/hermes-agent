@@ -583,3 +583,8 @@ Open findings to fix or decide:
      Gateway host. Composer paste, picker, and OS drag/drop image paths now
      upload bytes/data URLs to Gateway first and only use Electron-local saved
      paths as fallback.
+   - Second follow-up hardening:
+     the Desktop submit path retries `image.attach` after `image not found` by
+     uploading the image attachment's preview/data URL or Electron-readable
+     local file to Gateway first. This covers stale Composer attachments that
+     were already holding a MacBook-local path.

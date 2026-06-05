@@ -46,6 +46,16 @@ export function inlineErrorMessage(error: unknown, fallback: string): string {
   return (raw.match(/Error invoking remote method '[^']+': Error: (.+)$/)?.[1] ?? raw).replace(/^Error:\s*/, '').trim()
 }
 
+export function isImageNotFoundError(error: unknown): boolean {
+  return /image not found:/i.test(inlineErrorMessage(error, ''))
+}
+
+export function imageExtensionFromPath(filePath: string): string {
+  const ext = filePath.match(/\.(png|jpe?g|gif|webp|bmp|tiff?|svg|ico)$/i)?.[0]?.toLowerCase()
+
+  return ext === '.jpeg' ? '.jpg' : ext || '.png'
+}
+
 export function isSessionNotFoundError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error)
 

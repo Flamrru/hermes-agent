@@ -46,6 +46,10 @@ the detailed chronology below, but do not duplicate it here.
     drag/drop, clipboard). Those paths are not readable by the Mac Mini
     Gateway. Upload image bytes/data URLs to `image.upload` first; only fall
     back to Electron-local saved paths for older/local gateways.
+  - Submit must also recover from stale image attachments: if `image.attach`
+    fails with `image not found: /Users/<laptop-user>/...`, the Desktop
+    submit path should upload the attachment preview/local bytes to
+    `image.upload` and retry `image.attach` with the returned Mac Mini path.
   - `vision_analyze` keeps native multimodal tool results for native API
     providers, but the Claude CLI main runtime is forced through the auxiliary
     text path. The Claude-CLI parent tool proxy also strips any future
@@ -247,6 +251,9 @@ Image and browser vision behavior:
   laptop running the UI. Clipboard/picker/drop images from that laptop must
   still be uploaded to Gateway first; otherwise Hermes sees unreadable
   `/Users/<laptop-user>/...` paths.
+- The Desktop submit path should treat `image not found` for a laptop-local
+  image attachment as recoverable when a preview/data URL or local image bytes
+  are available, then retry attach with the server-local upload path.
 - Gateway `image.upload` is intentionally sessionless: it only writes uploaded
   browser bytes to `~/.hermes/images` and returns the server-local path. The
   normal per-session attachment still happens later through `image.attach`.
