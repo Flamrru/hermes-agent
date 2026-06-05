@@ -112,6 +112,34 @@ describe('extractClipboardImageBlobs', () => {
     expect(extractClipboardImageBlobs(clipboard)).toEqual([fromItem])
   })
 
+  it('prefers clipboard items over files to avoid double-attaching one paste', () => {
+    const fromItem = new File(['same image'], 'clipboard.png', {
+      lastModified: 123,
+      type: 'image/png'
+    })
+    const fromFiles = new File(['same image'], 'clipboard.png', {
+      lastModified: 456,
+      type: 'image/png'
+    })
+
+    const clipboard = {
+      files: {
+        length: 1,
+        item: (index: number) => (index === 0 ? fromFiles : null)
+      },
+      getData: () => '',
+      items: [
+        {
+          kind: 'file',
+          type: 'image/png',
+          getAsFile: () => fromItem
+        }
+      ]
+    } as unknown as DataTransfer
+
+    expect(extractClipboardImageBlobs(clipboard)).toEqual([fromItem])
+  })
+
   it('falls back to files when items has no image', () => {
     const image = new File([new Uint8Array([4, 5])], 'shot.jpg', {
       type: 'image/jpeg',

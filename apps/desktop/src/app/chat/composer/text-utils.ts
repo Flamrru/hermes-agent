@@ -55,7 +55,11 @@ export function extractClipboardImageBlobs(clipboard: DataTransfer): Blob[] {
   }
 
   // Chromium/Electron expose the same pasted image on both `items` and `files`.
-  if (blobs.length === 0 && clipboard.files?.length) {
+  if (blobs.length > 0) {
+    return blobs
+  }
+
+  if (clipboard.files?.length) {
     for (let i = 0; i < clipboard.files.length; i += 1) {
       const file = clipboard.files.item(i)
 
@@ -63,10 +67,6 @@ export function extractClipboardImageBlobs(clipboard: DataTransfer): Blob[] {
         push(file)
       }
     }
-  }
-
-  if (blobs.length > 0) {
-    return blobs
   }
 
   const text = clipboard.getData('text/plain').trim()

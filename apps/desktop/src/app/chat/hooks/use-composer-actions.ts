@@ -18,6 +18,8 @@ import { notify, notifyError } from '@/store/notifications'
 import type { ImageDetachResponse, ImageUploadResponse } from '../../types'
 
 const IMAGE_EXTENSION_PATTERN = /\.(png|jpe?g|gif|webp|bmp|tiff?|svg|ico)$/i
+const RECENT_IMAGE_ATTACH_TTL_MS = 1500
+const recentImageAttachKeys = new Map<string, number>()
 
 const BLOB_MIME_EXTENSION: Record<string, string> = {
   'image/bmp': '.bmp',
@@ -61,6 +63,31 @@ function imageMime(blob: Blob): string {
   const mime = blob.type.split(';')[0]?.trim().toLowerCase()
 
   return mime?.startsWith('image/') ? mime : 'image/png'
+}
+
+function imageDataKey(bytes: Uint8Array, mime: string): string {
+  const head = bytesToBase64(bytes.subarray(0, Math.min(bytes.length, 1024)))
+  const tail = bytesToBase64(bytes.subarray(Math.max(0, bytes.length - 1024)))
+
+  return `${mime}:${bytes.length}:${head}:${tail}`
+}
+
+function rememberImageAttach(key: string): boolean {
+  const now = Date.now()
+
+  for (const [candidate, timestamp] of recentImageAttachKeys) {
+    if (now - timestamp > RECENT_IMAGE_ATTACH_TTL_MS) {
+      recentImageAttachKeys.delete(candidate)
+    }
+  }
+
+  if (recentImageAttachKeys.has(key)) {
+    return false
+  }
+
+  recentImageAttachKeys.set(key, now)
+
+  return true
 }
 
 export function isImagePath(filePath: string): boolean {
@@ -458,6 +485,12 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
         const data = new Uint8Array(buffer)
         const ext = blobExtension(blob)
         const mime = imageMime(blob)
+        const attachKey = imageDataKey(data, mime)
+
+        if (!rememberImageAttach(attachKey)) {
+          return true
+        }
+
         const base64 = bytesToBase64(data)
         const previewUrl = dataUrlFromBase64(base64, mime)
         let savedPath = ''
