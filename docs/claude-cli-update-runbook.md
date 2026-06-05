@@ -70,6 +70,11 @@ the detailed chronology below, but do not duplicate it here.
     from the matching checkout first, or keep the previous Desktop bundle in
     place. A `/api/status` response with no desktop contract signal is a skew
     warning for new GUI builds.
+  - `com.hermes.dashboard` launchd args must keep global CLI flags before the
+    subcommand. Current fixed shape:
+    `hermes --tui dashboard --port 9119 --host 127.0.0.1 --no-open --skip-build`.
+    The old `hermes dashboard ... --tui ...` exits with argparse code 2 after
+    the 2026-06-05 rebase and takes the MacBook Desktop remote backend down.
   - Desktop chat scroll parity depends on two invariants: the latest user
     message container stays sticky (`StickyHumanMessageContainer` plus
     `[data-slot='aui_user-message-root']` CSS), and the custom TanStack
