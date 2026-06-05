@@ -64,6 +64,12 @@ the detailed chronology below, but do not duplicate it here.
     `CSC_IDENTITY_AUTO_DISCOVERY=false npm run builder -- --dir`.
   - Check the deployed build with
     `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+  - Do not swap the MacBook Desktop app to a freshly rebased bundle while its
+    remote Gateway/dashboard (`127.0.0.1:9119` through the SSH tunnel) is still
+    running an older backend contract. Either restart the Mac Mini dashboard
+    from the matching checkout first, or keep the previous Desktop bundle in
+    place. A `/api/status` response with no desktop contract signal is a skew
+    warning for new GUI builds.
   - Desktop chat scroll parity depends on two invariants: the latest user
     message container stays sticky (`StickyHumanMessageContainer` plus
     `[data-slot='aui_user-message-root']` CSS), and the custom TanStack
