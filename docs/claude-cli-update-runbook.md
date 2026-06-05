@@ -41,6 +41,11 @@ the detailed chronology below, but do not duplicate it here.
   - Remote browser/Desktop-Web clipboard images now have a byte-upload fallback
     to Gateway `image.upload`, then flow through the existing `image.attach`
     path from the Mac Mini filesystem.
+  - In remote Hermes Desktop mode, do not prefer Electron-local image paths
+    from the MacBook (`~/Library/Application Support/...`, Downloads, picker,
+    drag/drop, clipboard). Those paths are not readable by the Mac Mini
+    Gateway. Upload image bytes/data URLs to `image.upload` first; only fall
+    back to Electron-local saved paths for older/local gateways.
   - `vision_analyze` keeps native multimodal tool results for native API
     providers, but the Claude CLI main runtime is forced through the auxiliary
     text path. The Claude-CLI parent tool proxy also strips any future
@@ -238,6 +243,10 @@ Image and browser vision behavior:
   Gateway or be saved by the Electron bridge before submit. A client-local
   filesystem path from another Mac must not be treated as an available image on
   the Mac Mini.
+- Remote Hermes Desktop has an Electron bridge, but that bridge is local to the
+  laptop running the UI. Clipboard/picker/drop images from that laptop must
+  still be uploaded to Gateway first; otherwise Hermes sees unreadable
+  `/Users/<laptop-user>/...` paths.
 - Gateway `image.upload` is intentionally sessionless: it only writes uploaded
   browser bytes to `~/.hermes/images` and returns the server-local path. The
   normal per-session attachment still happens later through `image.attach`.

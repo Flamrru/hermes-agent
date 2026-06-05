@@ -577,3 +577,9 @@ Open findings to fix or decide:
      stores remote browser clipboard bytes under `~/.hermes/images`; the
      desktop composer uses that upload fallback when the Electron
      `saveImageBuffer` bridge is unavailable.
+   - Follow-up fix on 2026-06-05:
+     remote Hermes Desktop still has `saveImageBuffer`, but it writes to the
+     MacBook's `~/Library/Application Support/...`, not to the Mac Mini
+     Gateway host. Composer paste, picker, and OS drag/drop image paths now
+     upload bytes/data URLs to Gateway first and only use Electron-local saved
+     paths as fallback.

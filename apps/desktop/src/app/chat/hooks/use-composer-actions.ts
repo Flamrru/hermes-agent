@@ -47,6 +47,22 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+function dataUrlFromBase64(base64: string, mime: string): string {
+  return `data:${mime || 'image/png'};base64,${base64}`
+}
+
+function imageExtensionFromPath(filePath: string): string {
+  const ext = filePath.match(IMAGE_EXTENSION_PATTERN)?.[0]?.toLowerCase()
+
+  return ext === '.jpeg' ? '.jpg' : ext || '.png'
+}
+
+function imageMime(blob: Blob): string {
+  const mime = blob.type.split(';')[0]?.trim().toLowerCase()
+
+  return mime?.startsWith('image/') ? mime : 'image/png'
+}
+
 export function isImagePath(filePath: string): boolean {
   return IMAGE_EXTENSION_PATTERN.test(filePath)
 }
@@ -278,6 +294,10 @@ const attachToMain = (attachment: ComposerAttachment) => {
   requestComposerFocus('main')
 }
 
+interface ImageAttachOptions {
+  previewUrl?: string
+}
+
 export function useComposerActions({ activeSessionId, currentCwd, requestGateway }: ComposerActionsOptions) {
   const { t } = useI18n()
   const copy = t.desktop
@@ -385,36 +405,41 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
     [currentCwd]
   )
 
-  const attachImagePath = useCallback(
-    async (filePath: string) => {
-      if (!filePath) {
-        return false
+  const attachImagePath = useCallback(async (filePath: string, options: ImageAttachOptions = {}) => {
+    if (!filePath) {
+      return false
+    }
+
+    const baseAttachment: ComposerAttachment = {
+      id: attachmentId('image', filePath),
+      kind: 'image',
+      label: pathLabel(filePath),
+      detail: filePath,
+      path: filePath
+    }
+
+    attachToMain(baseAttachment)
+
+    if (options.previewUrl) {
+      addComposerAttachment({ ...baseAttachment, previewUrl: options.previewUrl })
+
+      return true
+    }
+
+    try {
+      const previewUrl = await attachmentPreviewDataUrl(filePath)
+
+      if (previewUrl) {
+        addComposerAttachment({ ...baseAttachment, previewUrl })
       }
 
-      const baseAttachment: ComposerAttachment = {
-        id: attachmentId('image', filePath),
-        kind: 'image',
-        label: pathLabel(filePath),
-        detail: filePath,
-        path: filePath
-      }
+      return true
+    } catch (err) {
+      notifyError(err, copy.imagePreviewFailed)
 
-      attachToMain(baseAttachment)
-
-      try {
-        const previewUrl = await attachmentPreviewDataUrl(filePath)
-
-        if (previewUrl) {
-          addComposerAttachment({ ...baseAttachment, previewUrl })
-        }
-
-        return true
-      } catch (err) {
-        notifyError(err, copy.imagePreviewFailed)
-
-        return true
-      }
-    },
+      return true
+    }
+  },
     [copy.imagePreviewFailed]
   )
 
@@ -432,23 +457,37 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
         const buffer = await blob.arrayBuffer()
         const data = new Uint8Array(buffer)
         const ext = blobExtension(blob)
+        const mime = imageMime(blob)
+        const base64 = bytesToBase64(data)
+        const previewUrl = dataUrlFromBase64(base64, mime)
         let savedPath = ''
+        let uploadError: unknown = null
+
+        try {
+          const uploaded = await requestGateway<ImageUploadResponse>('image.upload', {
+            base64,
+            ext,
+            mime
+          })
+
+          savedPath = uploaded.path || ''
+        } catch (err) {
+          uploadError = err
+        }
+
+        if (savedPath) {
+          return attachImagePath(savedPath, { previewUrl })
+        }
 
         if (window.hermesDesktop?.saveImageBuffer) {
           savedPath = await window.hermesDesktop.saveImageBuffer(data, ext)
         }
 
         if (!savedPath) {
-          const uploaded = await requestGateway<ImageUploadResponse>('image.upload', {
-            base64: bytesToBase64(data),
-            ext,
-            mime: blob.type || 'image/png'
-          })
+          if (uploadError) {
+            throw uploadError
+          }
 
-          savedPath = uploaded.path || ''
-        }
-
-        if (!savedPath) {
           notify({ kind: 'error', title: copy.imageAttach, message: copy.imageWriteFailed })
 
           return false
@@ -462,6 +501,30 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
       }
     },
     [attachImagePath, copy.imageAttach, copy.imageAttachFailed, copy.imageWriteFailed, requestGateway]
+  )
+
+  const attachLocalImagePathViaGateway = useCallback(
+    async (filePath: string) => {
+      try {
+        const dataUrl = await window.hermesDesktop?.readFileDataUrl(filePath)
+
+        if (dataUrl) {
+          const uploaded = await requestGateway<ImageUploadResponse>('image.upload', {
+            data_url: dataUrl,
+            ext: imageExtensionFromPath(filePath)
+          })
+
+          if (uploaded.path) {
+            return attachImagePath(uploaded.path, { previewUrl: dataUrl })
+          }
+        }
+      } catch {
+        // Older gateways do not expose image.upload. Fall back to path attach.
+      }
+
+      return attachImagePath(filePath)
+    },
+    [attachImagePath, requestGateway]
   )
 
   const pickImages = useCallback(async () => {
@@ -481,9 +544,9 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
     }
 
     for (const path of paths) {
-      await attachImagePath(path)
+      await attachLocalImagePathViaGateway(path)
     }
-  }, [attachImagePath, copy.attachImages, currentCwd, t.composer.images])
+  }, [attachLocalImagePathViaGateway, copy.attachImages, currentCwd, t.composer.images])
 
   const pasteClipboardImage = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -502,7 +565,7 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
           return false
         }
 
-        await attachImagePath(path)
+        await attachLocalImagePathViaGateway(path)
 
         return true
       } catch (err) {
@@ -513,7 +576,7 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
         return false
       }
     },
-    [attachImagePath, copy.clipboard, copy.clipboardPasteFailed, copy.noClipboardImage]
+    [attachLocalImagePathViaGateway, copy.clipboard, copy.clipboardPasteFailed, copy.noClipboardImage]
   )
 
   const attachContextFolderPath = useCallback(
@@ -594,7 +657,7 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
         const isImage = file.type.startsWith('image/') || isImagePath(file.name) || (filePath && isImagePath(filePath))
 
         if (isImage) {
-          if ((filePath && (await attachImagePath(filePath))) || (await attachImageBlob(file))) {
+          if ((await attachImageBlob(file)) || (filePath && (await attachImagePath(filePath)))) {
             attached = true
 
             continue
