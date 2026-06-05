@@ -54,6 +54,21 @@ the detailed chronology below, but do not duplicate it here.
     providers, but the Claude CLI main runtime is forced through the auxiliary
     text path. The Claude-CLI parent tool proxy also strips any future
     `data:image` text result before it can enter Claude Code history.
+- Remote Hermes Desktop on Dio's MacBook is deployable from the Mac Mini:
+  - Use SSH alias `macbook` (`flamurrrustemi@100.64.172.55`), not the
+    Tailscale device name `macbook-pro-3`.
+  - Fresh local Desktop bundle path after build/pack:
+    `apps/desktop/release/mac-arm64/Hermes.app`.
+  - If normal Electron packaging fails on macOS signing, build the directory
+    bundle with ad-hoc signing disabled:
+    `CSC_IDENTITY_AUTO_DISCOVERY=false npm run builder -- --dir`.
+  - Check the deployed build with
+    `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+  - Desktop chat scroll parity depends on two invariants: the latest user
+    message container stays sticky (`StickyHumanMessageContainer` plus
+    `[data-slot='aui_user-message-root']` CSS), and the custom TanStack
+    virtualizer `scrollToFn` must apply `options.adjustments` so resized large
+    code blocks do not jump the transcript.
 - Open context/compaction parity gap found and patched on 2026-06-04:
   - Claude Code CLI auto-compacted two routed live sessions before Hermes
     compressed them. The CLI injected `isCompactSummary: true` /
