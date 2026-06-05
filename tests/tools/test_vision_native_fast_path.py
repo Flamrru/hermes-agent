@@ -193,7 +193,9 @@ class TestHandleVisionAnalyzeFastPath:
 
         # Set runtime override so the handler thinks we're on opus@openrouter
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
-        set_runtime_main("openrouter", "anthropic/claude-opus-4.6")
+        set_runtime_main(
+            "openrouter", "anthropic/claude-opus-4.6", api_mode="chat_completions"
+        )
         try:
             # Mock decide_image_input_mode to always return "native" so the
             # fast path fires regardless of model-catalog state in CI.
@@ -210,6 +212,32 @@ class TestHandleVisionAnalyzeFastPath:
             f"Expected multimodal envelope, got {type(result).__name__}: {str(result)[:200]}"
         assert result.get("_multimodal") is True
 
+    def test_claude_cli_main_model_uses_aux_path_not_tool_result_image(self, tmp_path):
+        """Claude CLI MCP bridge cannot carry native image tool results."""
+        img = tmp_path / "x.png"
+        img.write_bytes(_TINY_PNG)
+
+        async def _aux_sentinel(*args, **kwargs):
+            return '{"sentinel": "aux-path"}'
+
+        from agent.auxiliary_client import set_runtime_main, clear_runtime_main
+        set_runtime_main("anthropic", "claude-opus-4-8", api_mode="claude_cli")
+        try:
+            with patch(
+                "agent.image_routing.decide_image_input_mode",
+                return_value="native",
+            ), patch(
+                "tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel,
+            ) as mock_aux:
+                coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
+                result = asyncio.get_event_loop().run_until_complete(coro)
+        finally:
+            clear_runtime_main()
+
+        assert isinstance(result, str)
+        assert json.loads(result) == {"sentinel": "aux-path"}
+        mock_aux.assert_called_once()
+
     def test_non_vision_main_model_falls_through_to_aux(self, tmp_path, monkeypatch):
         """Non-vision main model → fast path skipped, aux LLM path attempted."""
         img = tmp_path / "x.png"
@@ -219,7 +247,7 @@ class TestHandleVisionAnalyzeFastPath:
             return '{"sentinel": "aux-path"}'
 
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
-        set_runtime_main("openrouter", "qwen/qwen3-coder")
+        set_runtime_main("openrouter", "qwen/qwen3-coder", api_mode="chat_completions")
         try:
             with patch("tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel):
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
@@ -239,7 +267,11 @@ class TestHandleVisionAnalyzeFastPath:
             return '{"sentinel": "aux-path"}'
 
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
-        set_runtime_main("brand-new-provider", "anthropic/claude-opus-4.6")
+        set_runtime_main(
+            "brand-new-provider",
+            "anthropic/claude-opus-4.6",
+            api_mode="chat_completions",
+        )
         try:
             with patch("tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel):
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
@@ -259,7 +291,9 @@ class TestHandleVisionAnalyzeFastPath:
             return '{"sentinel": "aux-path"}'
 
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
-        set_runtime_main("brand-new-provider", "llava-v1.6")
+        set_runtime_main(
+            "brand-new-provider", "llava-v1.6", api_mode="chat_completions"
+        )
         try:
             with patch(
                 "hermes_cli.config.load_config",
@@ -284,7 +318,9 @@ class TestHandleVisionAnalyzeFastPath:
             return '{"sentinel": "aux-path"}'
 
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
-        set_runtime_main("brand-new-provider", "llava-v1.6")
+        set_runtime_main(
+            "brand-new-provider", "llava-v1.6", api_mode="chat_completions"
+        )
         try:
             with patch(
                 "hermes_cli.config.load_config",

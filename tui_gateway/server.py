@@ -1,4 +1,6 @@
 import atexit
+import base64
+import binascii
 import concurrent.futures
 import contextlib
 import contextvars
@@ -39,6 +41,18 @@ from tui_gateway.transport import (
 logger = logging.getLogger(__name__)
 
 _hermes_home = get_hermes_home()
+_IMAGE_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+_IMAGE_UPLOAD_MIME_EXTENSIONS = {
+    "image/bmp": ".bmp",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/svg+xml": ".svg",
+    "image/tiff": ".tiff",
+    "image/webp": ".webp",
+    "image/x-icon": ".ico",
+}
 load_hermes_dotenv(
     hermes_home=_hermes_home, project_env=Path(__file__).parent.parent / ".env"
 )
@@ -1199,6 +1213,54 @@ def _image_meta(path: Path) -> dict:
     except Exception:
         pass
     return meta
+
+
+def _image_upload_ext(mime: str, ext: str = "") -> str:
+    raw_ext = str(ext or "").strip().lower()
+    if raw_ext and not raw_ext.startswith("."):
+        raw_ext = f".{raw_ext}"
+    allowed_exts = {
+        ".bmp",
+        ".gif",
+        ".ico",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".svg",
+        ".tif",
+        ".tiff",
+        ".webp",
+    }
+    if raw_ext and raw_ext in allowed_exts:
+        return ".jpg" if raw_ext == ".jpeg" else raw_ext
+    return _IMAGE_UPLOAD_MIME_EXTENSIONS.get(str(mime or "").strip().lower(), ".png")
+
+
+def _decode_uploaded_image(params: dict) -> tuple[bytes, str]:
+    data_url = str(params.get("data_url") or "").strip()
+    mime = str(params.get("mime") or "").split(";", 1)[0].strip().lower()
+    payload = str(params.get("base64") or "").strip()
+    if data_url:
+        header, sep, data = data_url.partition(",")
+        if not sep or not header.lower().startswith("data:image/"):
+            raise ValueError("data_url must be a data:image URL")
+        mime = header[len("data:"):].split(";", 1)[0].strip().lower()
+        payload = data.strip()
+    if not mime.startswith("image/"):
+        raise ValueError("mime must be an image/* type")
+    if not payload:
+        raise ValueError("base64 image payload required")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("invalid base64 image payload") from exc
+    if not raw:
+        raise ValueError("empty image payload")
+    if len(raw) > _IMAGE_UPLOAD_MAX_BYTES:
+        raise ValueError(
+            f"image upload is {len(raw)} bytes, max {_IMAGE_UPLOAD_MAX_BYTES}"
+        )
+    return raw, mime
 
 
 def _ok(rid, result: dict) -> dict:
@@ -9266,6 +9328,12 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                         title_callback=lambda t, _k=_title_key: _emit(
                             "session.title", sid, {"session_id": _k, "title": t}
                         ),
+                        main_runtime={
+                            "model": getattr(agent, "model", "") or "",
+                            "provider": getattr(agent, "provider", "") or "",
+                            "base_url": getattr(agent, "base_url", "") or "",
+                            "api_mode": getattr(agent, "api_mode", "") or "",
+                        },
                     )
                 except Exception:
                     pass
@@ -9433,6 +9501,37 @@ def _(rid, params: dict) -> dict:
             "attached": True,
             "path": str(img_path),
             "count": len(session["attached_images"]),
+            **_image_meta(img_path),
+        },
+    )
+
+
+@method("image.upload")
+def _(rid, params: dict) -> dict:
+    try:
+        raw, mime = _decode_uploaded_image(params)
+    except ValueError as exc:
+        return _err(rid, 4016, str(exc))
+
+    ext = _image_upload_ext(mime, str(params.get("ext") or ""))
+    img_dir = _hermes_home / "images"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    img_path = (
+        img_dir
+        / f"upload_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}{ext}"
+    )
+    try:
+        img_path.write_bytes(raw)
+    except Exception as exc:
+        return _err(rid, 5027, f"image upload failed: {exc}")
+
+    return _ok(
+        rid,
+        {
+            "uploaded": True,
+            "path": str(img_path),
+            "mime": mime,
+            "size": len(raw),
             **_image_meta(img_path),
         },
     )

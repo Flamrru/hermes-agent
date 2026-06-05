@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -1814,7 +1815,9 @@ def test_startup_runtime_resolves_short_alias_without_network(monkeypatch):
 
     model, provider = server._resolve_startup_runtime()
 
-    assert provider == "anthropic"
+    # The private Claude-CLI catalog includes short aliases, so `auto` can
+    # resolve this locally without falling through to network-backed detectors.
+    assert provider == "claude-cli"
     assert model.startswith("claude-sonnet")
 
 
@@ -1833,7 +1836,7 @@ def test_startup_runtime_does_not_call_network_detector(monkeypatch):
     model, provider = server._resolve_startup_runtime()
 
     assert model
-    assert provider in {None, "anthropic"}
+    assert provider == "claude-cli"
 
 
 def _session(agent=None, **extra):
@@ -4419,6 +4422,32 @@ def test_file_attach_quotes_ref_with_spaces(monkeypatch, tmp_path):
         server._sessions.pop("sid", None)
 
 
+def test_image_upload_writes_browser_clipboard_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(server, "_hermes_home", tmp_path)
+    raw = b"\x89PNG\r\n\x1a\n" + (b"\0" * 8)
+
+    resp = server.handle_request(
+        {
+            "id": "1",
+            "method": "image.upload",
+            "params": {
+                "base64": base64.b64encode(raw).decode("ascii"),
+                "mime": "image/png",
+                "ext": ".png",
+            },
+        }
+    )
+
+    result = resp["result"]
+    path = Path(result["path"])
+    assert result["uploaded"] is True
+    assert result["mime"] == "image/png"
+    assert result["size"] == len(raw)
+    assert result["name"].endswith(".png")
+    assert path.parent == tmp_path / "images"
+    assert path.read_bytes() == raw
+
+
 def test_commands_catalog_surfaces_quick_commands(monkeypatch):
     monkeypatch.setattr(
         server,
@@ -6194,6 +6223,11 @@ def test_prompt_submit_auto_titles_session_on_complete(monkeypatch):
     """maybe_auto_title is called after a successful (complete) prompt."""
 
     class _Agent:
+        model = "claude-opus-4-8"
+        provider = "anthropic"
+        base_url = ""
+        api_mode = "claude_cli"
+
         def run_conversation(
             self, prompt, conversation_history=None, stream_callback=None
         ):
@@ -6226,6 +6260,12 @@ def test_prompt_submit_auto_titles_session_on_complete(monkeypatch):
     assert args[1] == "session-key"
     assert args[2] == "Tell me about Rome"
     assert args[3] == "Rome was founded in 753 BC."
+    assert mock_title.call_args.kwargs["main_runtime"] == {
+        "model": "claude-opus-4-8",
+        "provider": "anthropic",
+        "base_url": "",
+        "api_mode": "claude_cli",
+    }
 
 
 def test_prompt_submit_skips_auto_title_when_interrupted(monkeypatch):
@@ -6923,6 +6963,10 @@ def test_browser_manage_connect_default_local_reports_launch_hint(monkeypatch):
                 return_value=ChromeDebugLaunch(),
             ),
             patch("hermes_cli.browser_connect.manual_chrome_debug_command", return_value=None),
+            patch(
+                "hermes_cli.browser_connect.manual_chrome_debug_command",
+                return_value=None,
+            ),
             patch(
                 "hermes_cli.browser_connect.get_chrome_debug_candidates",
                 return_value=[],

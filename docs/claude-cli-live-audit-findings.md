@@ -388,3 +388,192 @@ Open findings to fix or decide:
      immediately afterward passed.
    - Memory post-recovery recall `E2E_PARITY_10_KANTENCHECK_RECALL`: fresh chat
      recalled `Kantencheck → Risiko → Evidenz → nächster Fix`.
+
+## 2026-06-04 Claude CLI Compaction Audit
+
+28. Claude Code CLI auto-compacted routed sessions before Hermes did.
+   - Symptom: Telegram showed a raw compact-summary style chunk containing
+     sections such as `Problem Solving` and `All user messages`.
+   - Source was Claude Code CLI internal auto-compaction, not Hermes native
+     context compression.
+   - Main affected live Claude CLI sessions:
+     - `93516a34-492a-4cea-abe1-a14145dc277d`
+       (`~/.claude/projects/-Users-dio-Clawd/93516a34-492a-4cea-abe1-a14145dc277d.jsonl`)
+       received a compact handoff at `2026-06-04T19:43:44Z`
+       (`2026-06-04 21:43:44` Europe/Zurich), line 317.
+     - `6e203be5-de94-48e3-8322-4a71bc7b15a9`
+       (`~/.claude/projects/-Users-dio-Clawd/6e203be5-de94-48e3-8322-4a71bc7b15a9.jsonl`)
+       received a compact handoff at `2026-06-04T19:44:47Z`
+       (`2026-06-04 21:44:47` Europe/Zurich), line 260.
+   - Claude Code marked those injected handoff messages with
+     `isCompactSummary: true` and `isVisibleInTranscriptOnly: true`; the text
+     begins `This session is being continued from a previous conversation that
+     ran out of context...`.
+   - The associated sidechain files were:
+     - `.../93516a34-492a-4cea-abe1-a14145dc277d/subagents/agent-acompact-34d9b9fec6e5a31b.jsonl`
+     - `.../6e203be5-de94-48e3-8322-4a71bc7b15a9/subagents/agent-acompact-a6ca06e474f7f3c6.jsonl`
+   - Hermes bindings did not rotate after the CLI compact:
+     - `8b5958e6ac91bba8e0be1c8e -> 93516a34-492a-4cea-abe1-a14145dc277d`
+     - `040d3ea152e49bef40a6cf37 -> 6e203be5-de94-48e3-8322-4a71bc7b15a9`
+   - Hermes logs showed continued `mode=resume` against those same Claude
+     session IDs after the compact marker, so the bridge treated Claude Code's
+     internal compaction as if it were just normal resume state.
+
+29. The compact trigger is unresolved; do not treat 165K as the Opus 4.8 window.
+   - Hermes model metadata has `claude-opus-4-8: 1000000`, so with
+     `compression.threshold: 0.5` the built-in compressor waits until roughly
+     500K tokens.
+   - The affected Claude Code JSONLs show internal compact happening while the
+     largest visible request usage snapshots were much lower:
+     - `93516a34...`: `cache_read_input_tokens=163710`,
+       `cache_creation_input_tokens=1216`, input sum `~164928`.
+     - `6e203be5...`: `cache_read_input_tokens=166275`,
+       `cache_creation_input_tokens=1089`, input sum `~167366`.
+   - Older routed Claude CLI sessions show the same pattern:
+     `589d1f30...`, `0dfd9344...`, and `9d1c71c8...` compacted around
+     `~163K-171K` visible cached-context snapshots.
+   - User correction on 2026-06-04: direct Claude Code CLI with Opus 1M can run
+     much longer before compaction, so the observed 165K compacts must not be
+     documented as the true Claude CLI Opus context window.
+   - Current safer interpretation: in this Hermes headless Claude CLI route
+     (`--print`, stream-json, resume, MCP bridge, disabled native tools), Claude
+     Code decided to auto-compact for an unresolved reason. Possible causes
+     include CLI-mode heuristics, transcript/tool-loop state, hidden accounting,
+     or a route-specific setting/bug. More instrumentation or a minimal repro is
+     needed before lowering the effective Opus 4.8 context limit.
+
+30. Hermes token accounting is wrong for Claude CLI usage.
+   - `ClaudeCliRuntime` logs raw CLI usage such as `cached_tokens` and
+     `cache_write_tokens`, but the conversation loop normalizes usage with
+     `provider=anthropic` and `api_mode=claude_cli`.
+   - `normalize_usage()` currently checks `provider == "anthropic"` before
+     handling `api_mode=claude_cli`, so it reads Anthropic-style top-level
+     fields from an OpenAI-shaped `SimpleNamespace` and returns zeros.
+   - Result observed in logs/state: `API call #... in=0 out=0 total=0` and
+     `state.db` session token columns stayed zero for sessions that clearly had
+     large Claude CLI cache reads/writes.
+   - This means Hermes cannot currently use provider-reported CLI usage to
+     decide when to compact or rotate. Fix usage normalization first.
+
+31. The visible compact-summary leak is a streaming filter bug.
+   - `ClaudeCliRuntime._extract_text_delta()` extracts `message.content[].text`
+     from any CLI event without rejecting `isSidechain`, `agentId`,
+     `isCompactSummary`, `isVisibleInTranscriptOnly`, or compact sidechain
+     events.
+   - The bridge must never stream/finalize Claude Code internal compact
+     summaries. Those summaries are Claude Code's private transcript handoff,
+     not user-visible Hermes output and not Hermes native compression.
+   - Candidate fix: add a strict `_is_internal_claude_cli_transcript_event()`
+     filter and apply it before streaming text, final result fallback parsing,
+     and internal tool event extraction.
+
+32. Required parity fix direction.
+   - Keep caching: normal follow-ups still resume the per-Hermes-thread Claude
+     CLI session and send only `delta_messages=1`.
+   - Do not blindly lower `claude-opus-4-8` to a 200K context limit. Main model
+     selection is correct and direct Claude Code CLI may have the 1M Opus
+     window.
+   - Fix usage normalization so Hermes has real Claude CLI usage data, then add
+     explicit instrumentation around Claude Code compact markers before choosing
+     any preemptive Hermes compression threshold.
+   - When Hermes compression succeeds, invalidate/rotate the Claude CLI binding
+     so the next model call starts a fresh Claude CLI session seeded with
+     Hermes' compacted context. This preserves cache within each epoch while
+     preventing Claude Code from owning compaction.
+   - If a bound Claude session JSONL already contains `isCompactSummary`, treat
+     that binding as stale and start fresh rather than resuming through a
+     Claude Code compacted transcript.
+   - Do not change native Anthropic/API mode context behavior: direct API Opus
+     4.8 can still be 1M. Any lower Claude-CLI-specific horizon must be proven
+     by route-specific evidence, not inferred from the 165K compact events alone.
+
+33. Main model selection is correct, but one title-generation path regressed.
+   - Active config on 2026-06-04 is:
+     `model.default: claude-opus-4-8`, `model.provider: anthropic`,
+     `model.runtime: claude-cli`, `model.api_mode: claude_cli`.
+   - Recent main chat `Claude CLI runtime request` logs and the corresponding
+     `~/.claude/projects/-Users-dio-Clawd/*.jsonl` files report
+     `claude-opus-4-8`; this is not merely a Hermes config value.
+   - The CLI bridge passes the normalized Hermes model through as
+     `--model claude-opus-4-8`, so main-chat Opus routing is correct.
+   - That still does not prove Hermes is selecting the 1M Opus variant. The
+     Claude CLI bridge currently passes only `--model claude-opus-4-8`; it does
+     not pass `--betas context-1m-2025-08-07`, a `:1m`/`@default` variant suffix,
+     or any other explicit long-context selector.
+   - Local catalogs list `claude-opus-4-8` / `anthropic/claude-opus-4.8` as
+     1M-capable, but the Claude Code JSONL only records the model slug, not the
+     effective context variant. If Claude Code distinguishes 200K vs 1M by
+     account setting, beta header, alias, or UI selector, Hermes currently
+     delegates that choice to Claude Code's default behavior.
+   - The unresolved issue is not the model ID; it is why Claude Code compacted
+     routed Hermes sessions around 165K visible input even though Opus 4.8 is
+     configured and direct Claude Code Opus 1M can run much longer.
+   - Separate cost regression found in the TUI/dashboard path:
+     `tui_gateway/server.py` calls `maybe_auto_title()` without `main_runtime`,
+     so the title auxiliary can resolve `auto` to main Opus 4.8. Log evidence:
+     `2026-06-04 22:13:19` title generation used `claude-opus-4-8` with
+     `tools=0`. Gateway/Telegram and CLI paths already pass `main_runtime` and
+     therefore can use the Claude-CLI title Haiku override.
+
+34. 2026-06-04 patch for 1M selection, compact leaks, usage accounting, and
+    TUI title parity.
+   - Claude Code's documented long-context selector is `[1m]`. The bridge now
+     normalizes Opus 4.6/4.7/4.8 full model IDs to
+     `claude-opus-4-{6,7,8}[1m]` for Claude CLI, unless
+     `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` is set in the Hermes process
+     environment. This is intentionally Opus-only; Sonnet 1M can still be
+     requested explicitly as `sonnet[1m]` or a full Sonnet model with `[1m]`.
+   - Runtime contract is now
+     `system-prompt-v4-native-tools-disabled-opus-1m`, so old bare-Opus CLI
+     bindings do not silently resume into the previous context variant.
+   - Claude Code internal compact transcript events are filtered before live
+     streaming, final text fallback, and shadow tool-event ingestion. Bound
+     sessions whose JSONL already contains compact markers are started fresh;
+     sessions that compact during a call are not saved as future resume
+     bindings.
+   - `normalize_usage()` now handles `api_mode=claude_cli` before
+     `provider=anthropic`, so Claude Code's non-cache `input_tokens` plus
+     cache-read/cache-write buckets feed real usage into Hermes.
+   - TUI/dashboard auto-title now passes `main_runtime` to `maybe_auto_title()`
+     and therefore follows the same Claude-CLI Haiku override as
+     Gateway/Telegram.
+   - Focused validation:
+     `py_compile` for touched runtime/usage/TUI/test files passed;
+     `pytest -n0 tests/agent/test_claude_cli_runtime.py
+     tests/agent/test_usage_pricing.py
+     tests/test_tui_gateway_server.py::test_prompt_submit_auto_titles_session_on_complete
+     -q` passed with `52 passed, 1 warning`.
+   - Live Gateway still needs restart/re-smoke before claiming production
+     green. Expected post-restart evidence: `model=claude-opus-4-8[1m]`,
+     normal follow-ups `mode=resume delta_messages=1`, no compact-summary
+     Telegram chunks, and nonzero Hermes token/cache buckets.
+
+35. 2026-06-05 image/vision bridge incident.
+   - User sent a Desktop/TUI example image from a MacBook path:
+     `@file:/Users/flamurrrustemi/Downloads/asdsad.png`.
+   - Claude Code recorded it only as a context warning: path outside allowed
+     workspace. The main Hermes Claude CLI request logged `cli_images=0`, so no
+     structured image attachment reached the model.
+   - The agent manually copied the file to the Mac Mini with SSH/rsync. The
+     resulting `/tmp/rav_npa/asdsad.png` was only 67 KB, so the later failure
+     was not an image-size problem.
+   - `vision_analyze` used its native fast-path and returned a multimodal image
+     envelope. Through the Claude CLI MCP bridge this became a text tool result
+     containing `data:image/png;base64,...`; Claude Code saved it to
+     `tool-results/mcp-hermes-vision_analyze-*.txt` because the result was
+     91,869 characters.
+   - Existing Claude CLI image hydration for normal message image parts remains
+     correct and must be preserved: data images become stable local files and
+     the CLI prompt gets `@/absolute/path`, with small `prompt_chars`.
+   - Fix direction:
+     keep native API multimodal fast-paths, but prevent Claude-CLI MCP tool
+     results from serializing image/base64 envelopes as text. Separately,
+     Desktop-Web/browser clipboard paste needs a byte-upload fallback when the
+     Electron `saveImageBuffer` bridge is unavailable.
+   - Patch applied:
+     `vision_analyze` skips native image tool-result envelopes when the main
+     runtime is `api_mode=claude_cli`; `ClaudeCliParentToolProxy` strips any
+     future `data:image` multimodal result down to text; Gateway `image.upload`
+     stores remote browser clipboard bytes under `~/.hermes/images`; the
+     desktop composer uses that upload fallback when the Electron
+     `saveImageBuffer` bridge is unavailable.

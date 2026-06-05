@@ -35,7 +35,7 @@ CLAUDE_CLI_MARKER_BASE_URL = "claude-cli://local"
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _SESSION_FILE_NAME = "claude_cli_sessions.json"
-_RUNTIME_CONTRACT_VERSION = "system-prompt-v3-native-tools-disabled"
+_RUNTIME_CONTRACT_VERSION = "system-prompt-v4-native-tools-disabled-opus-1m"
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,20 @@ _DATA_IMAGE_PREFIX = "data:image/"
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _INTERNAL_TOOL_TEXT_LIMIT = 12000
 _INTERNAL_TOOL_ARGUMENTS_LIMIT = 4000
+_CLAUDE_CLI_1M_SUFFIX = "[1m]"
+_CLAUDE_CLI_1M_OPUS_PATTERN = re.compile(r"^claude-opus-4-(?:6|7|8)$", re.IGNORECASE)
+_CLAUDE_CLI_COMPACT_TEXT_PREFIX = (
+    "This session is being continued from a previous conversation that ran out of context"
+)
+_CLAUDE_CLI_COMPACT_MARKERS = (
+    '"isCompactSummary":true',
+    '"isCompactSummary": true',
+    '"isVisibleInTranscriptOnly":true',
+    '"isVisibleInTranscriptOnly": true',
+    "Conversation compacted",
+    "agent-acompact",
+    _CLAUDE_CLI_COMPACT_TEXT_PREFIX,
+)
 _CLAUDE_CLI_EFFORT_MAP = {
     "minimal": "low",
     "low": "low",
@@ -129,8 +143,66 @@ def _normalize_claude_cli_model(model: str | None) -> str:
         if provider.lower() in {"anthropic", "claude", "claude-cli"} and bare:
             name = bare
     if name.startswith("claude-"):
-        return name.replace(".", "-")
+        name = name.replace(".", "-")
+    return _maybe_enable_claude_cli_1m_context(name)
+
+
+def _maybe_enable_claude_cli_1m_context(name: str) -> str:
+    if not name:
+        return name
+    lower = name.lower()
+    if _CLAUDE_CLI_1M_SUFFIX in lower:
+        return name
+    disabled = os.getenv("CLAUDE_CODE_DISABLE_1M_CONTEXT", "").strip().lower()
+    if disabled in {"1", "true", "yes", "on"}:
+        return name
+    if _CLAUDE_CLI_1M_OPUS_PATTERN.match(name):
+        return f"{name}{_CLAUDE_CLI_1M_SUFFIX}"
     return name
+
+
+def _is_truthy_event_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _looks_like_claude_cli_compact_summary_text(text: Any) -> bool:
+    value = str(text or "").strip()
+    return bool(value and value.startswith(_CLAUDE_CLI_COMPACT_TEXT_PREFIX))
+
+
+def _is_internal_claude_cli_transcript_event(event: dict[str, Any]) -> bool:
+    if not isinstance(event, dict):
+        return False
+    for key in ("isCompactSummary", "isVisibleInTranscriptOnly", "isSidechain"):
+        if _is_truthy_event_flag(event.get(key)):
+            return True
+    if event.get("agentId"):
+        return True
+    message = event.get("message")
+    if isinstance(message, dict):
+        for key in ("isCompactSummary", "isVisibleInTranscriptOnly", "isSidechain"):
+            if _is_truthy_event_flag(message.get(key)):
+                return True
+        if message.get("agentId"):
+            return True
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and _looks_like_claude_cli_compact_summary_text(
+                    part.get("text")
+                ):
+                    return True
+    if str(event.get("type") or "") == "system":
+        content = event.get("content")
+        if isinstance(content, str) and "Conversation compacted" in content:
+            return True
+    if _looks_like_claude_cli_compact_summary_text(event.get("result")):
+        return True
+    return False
 
 
 def _claude_cli_effort_from_reasoning_config(reasoning_config: dict[str, Any] | None) -> str | None:
@@ -570,12 +642,15 @@ class ClaudeCliRuntime:
         tool_names = self.enabled_tools or _stable_tool_names(
             name for name in (_tool_name(t) for t in (tools or [])) if name
         )
-        context_hash = self._context_hash(model=model, messages=request_messages, tools=tools)
-        context_hash_parts = self._context_hash_parts(model=model, messages=request_messages, tools=tools)
+        normalized_model = _normalize_claude_cli_model(model)
+        context_hash = self._context_hash(model=normalized_model, messages=request_messages, tools=tools)
+        context_hash_parts = self._context_hash_parts(model=normalized_model, messages=request_messages, tools=tools)
         context_stats = self._context_hash_stats(messages=request_messages, tools=tools)
         tool_names_hash = _sha256_text(_json_dumps_stable(tool_names))
         binding = self._load_binding()
         sent_count = int(binding.get("sent_message_count") or 0) if binding else 0
+        binding_session_id = str(binding.get("session_id") or "") if binding else ""
+        binding_has_compact_marker = self._session_jsonl_has_compact_marker(binding_session_id)
         prefix_hash = (
             self._messages_hash(request_messages[:sent_count])
             if sent_count and sent_count <= len(request_messages)
@@ -587,8 +662,8 @@ class ClaudeCliRuntime:
             prefix_hash=prefix_hash,
             sent_count=sent_count,
             message_count=len(request_messages),
+            binding_compacted=binding_has_compact_marker,
         )
-        binding_session_id = str(binding.get("session_id") or "") if binding else ""
         context_changed = bool(binding and binding.get("context_hash") != context_hash)
         prefix_changed = bool(binding and binding.get("prefix_hash") != prefix_hash)
         binding_context_parts = binding.get("context_hash_parts") if binding else None
@@ -602,6 +677,7 @@ class ClaudeCliRuntime:
         can_resume = bool(
             binding
             and binding_session_id
+            and not binding_has_compact_marker
             and binding.get("runtime_contract_version") == _RUNTIME_CONTRACT_VERSION
             and len(request_messages) > sent_count
         )
@@ -623,7 +699,6 @@ class ClaudeCliRuntime:
         if _DATA_IMAGE_PREFIX in prompt_text:
             raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
 
-        normalized_model = _normalize_claude_cli_model(model)
         cli_effort = _claude_cli_effort_from_reasoning_config(reasoning_config)
         binding_jsonl_bytes, binding_jsonl_mtime = (
             self._session_jsonl_stats(str(binding.get("session_id") or ""))
@@ -641,7 +716,7 @@ class ClaudeCliRuntime:
             "cli_effort=%s context_parts=%s binding_context_parts=%s "
             "context_part_changes=%s system_messages=%d system_chars=%d "
             "tool_defs=%d tool_schema_hash=%s tool_names_hash=%s binding_tool_names_hash=%s "
-            "tool_names_changed=%s cwd=%s command=%s args_hash=%s",
+            "tool_names_changed=%s binding_compacted=%s cwd=%s command=%s args_hash=%s",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -676,6 +751,7 @@ class ClaudeCliRuntime:
             _short_hash(tool_names_hash),
             _short_hash(binding_tool_names_hash),
             tool_names_changed,
+            binding_has_compact_marker,
             self.cwd,
             self.command,
             _short_hash(context_hash_parts["args"]),
@@ -695,7 +771,8 @@ class ClaudeCliRuntime:
             parent_tool_proxy_url=parent_tool_proxy_url,
             parent_tool_proxy_token=parent_tool_proxy_token,
         )
-        if session_id:
+        session_has_compact_marker = self._session_jsonl_has_compact_marker(session_id or "")
+        if session_id and not session_has_compact_marker:
             self._save_binding(
                 {
                     "session_id": session_id,
@@ -703,19 +780,27 @@ class ClaudeCliRuntime:
                     "prefix_hash": self._messages_hash(request_messages),
                     "context_hash": context_hash,
                     "context_hash_parts": context_hash_parts,
-                    "model": model or "",
+                    "model": normalized_model,
                     "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
                     "tool_names_hash": tool_names_hash,
                     "tool_names_count": len(tool_names),
                     "updated_at": time.time(),
                 }
             )
+        elif session_id and session_has_compact_marker:
+            self._delete_binding()
+            logger.warning(
+                "Claude CLI session contains compact marker; not saving binding "
+                "session_id=%s session_key=%s",
+                session_id,
+                self.session_key,
+            )
         usage = output.get("usage") if isinstance(output, dict) else {}
         response_jsonl_bytes, response_jsonl_mtime = self._session_jsonl_stats(session_id or "")
         logger.info(
             "Claude CLI runtime response: session_id=%s prompt_tokens=%s "
             "completion_tokens=%s cached_tokens=%s cache_write_tokens=%s "
-            "session_jsonl_bytes=%s session_jsonl_mtime=%s",
+            "session_jsonl_bytes=%s session_jsonl_mtime=%s session_compacted=%s",
             session_id or "",
             usage.get("prompt_tokens") if isinstance(usage, dict) else None,
             usage.get("completion_tokens") if isinstance(usage, dict) else None,
@@ -723,8 +808,9 @@ class ClaudeCliRuntime:
             usage.get("cache_write_tokens") if isinstance(usage, dict) else None,
             response_jsonl_bytes,
             response_jsonl_mtime,
+            session_has_compact_marker,
         )
-        return self._to_openai_response(output, model=model)
+        return self._to_openai_response(output, model=normalized_model)
 
     def _fresh_reason(
         self,
@@ -734,11 +820,14 @@ class ClaudeCliRuntime:
         prefix_hash: str,
         sent_count: int,
         message_count: int,
+        binding_compacted: bool = False,
     ) -> str:
         if not binding:
             return "no_binding"
         if not binding.get("session_id"):
             return "binding_missing_session_id"
+        if binding_compacted:
+            return "binding_compacted"
         if binding.get("runtime_contract_version") != _RUNTIME_CONTRACT_VERSION:
             return "runtime_contract_version_mismatch"
         if sent_count > message_count:
@@ -752,23 +841,44 @@ class ClaudeCliRuntime:
         return "unknown"
 
     def _session_jsonl_stats(self, session_id: str) -> tuple[int | None, int | None]:
-        session_id = str(session_id or "").strip()
-        if not session_id:
-            return None, None
         try:
-            projects_dir = Path.home() / ".claude" / "projects"
-            if not projects_dir.exists():
+            newest = self._session_jsonl_path(session_id)
+            if newest is None:
                 return None, None
-            candidates = list(projects_dir.glob(f"**/{session_id}.jsonl"))
-            if not candidates:
-                candidates = list(projects_dir.glob(f"**/*{session_id}*.jsonl"))
-            if not candidates:
-                return None, None
-            newest = max(candidates, key=lambda p: p.stat().st_mtime)
             stat = newest.stat()
             return int(stat.st_size), int(stat.st_mtime)
         except Exception:
             return None, None
+
+    def _session_jsonl_path(self, session_id: str) -> Path | None:
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None
+        try:
+            projects_dir = Path.home() / ".claude" / "projects"
+            if not projects_dir.exists():
+                return None
+            candidates = list(projects_dir.glob(f"**/{session_id}.jsonl"))
+            if not candidates:
+                candidates = list(projects_dir.glob(f"**/*{session_id}*.jsonl"))
+            if not candidates:
+                return None
+            return max(candidates, key=lambda p: p.stat().st_mtime)
+        except Exception:
+            return None
+
+    def _session_jsonl_has_compact_marker(self, session_id: str) -> bool:
+        path = self._session_jsonl_path(session_id)
+        if path is None:
+            return False
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                for raw_line in f:
+                    if any(marker in raw_line for marker in _CLAUDE_CLI_COMPACT_MARKERS):
+                        return True
+        except Exception:
+            return False
+        return False
 
     def _context_hash(
         self,
@@ -857,6 +967,17 @@ class ClaudeCliRuntime:
     def _save_binding(self, binding: dict[str, Any]) -> None:
         data = self._load_all_bindings()
         data[self.session_key] = binding
+        self._session_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._session_file.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+        tmp.replace(self._session_file)
+
+    def _delete_binding(self) -> None:
+        data = self._load_all_bindings()
+        if self.session_key not in data:
+            return
+        data.pop(self.session_key, None)
         self._session_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self._session_file.with_suffix(".tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1038,6 +1159,8 @@ class ClaudeCliRuntime:
             return
         if not isinstance(event, dict):
             return
+        if _is_internal_claude_cli_transcript_event(event):
+            return
 
         text_delta = self._extract_live_text_delta(event, state)
         if text_delta:
@@ -1060,6 +1183,8 @@ class ClaudeCliRuntime:
             logger.debug("Claude CLI live tool-boundary callback failed", exc_info=True)
 
     def _extract_live_text_delta(self, event: dict[str, Any], state: dict[str, Any]) -> str:
+        if _is_internal_claude_cli_transcript_event(event):
+            return ""
         if str(event.get("type") or "") == "result":
             return ""
 
@@ -1086,6 +1211,8 @@ class ClaudeCliRuntime:
         return ""
 
     def _extract_message_text(self, event: dict[str, Any]) -> str | None:
+        if _is_internal_claude_cli_transcript_event(event):
+            return None
         message = event.get("message")
         if not isinstance(message, dict):
             return None
@@ -1533,6 +1660,7 @@ class ClaudeCliRuntime:
         is_error = False
         internal_tool_events: list[dict[str, Any]] = []
         tool_names_by_id: dict[str, str] = {}
+
         for raw_line in stdout.splitlines():
             line = raw_line.strip()
             if not line:
@@ -1542,8 +1670,12 @@ class ClaudeCliRuntime:
             except Exception:
                 delta_text += raw_line + "\n"
                 continue
+
             if not isinstance(event, dict):
                 continue
+            if _is_internal_claude_cli_transcript_event(event):
+                continue
+
             session_id = (
                 event.get("session_id")
                 or event.get("sessionId")
@@ -1563,9 +1695,14 @@ class ClaudeCliRuntime:
             )
             event_type = str(event.get("type") or "")
             if event_type == "result" and isinstance(event.get("result"), str):
-                result_text = event["result"]
+                if not _looks_like_claude_cli_compact_summary_text(event["result"]):
+                    result_text = event["result"]
                 continue
-            if isinstance(event.get("result"), str) and not result_text:
+            if (
+                isinstance(event.get("result"), str)
+                and not result_text
+                and not _looks_like_claude_cli_compact_summary_text(event.get("result"))
+            ):
                 result_text = event["result"]
             text_delta = self._extract_text_delta(event)
             if text_delta:
@@ -1575,6 +1712,7 @@ class ClaudeCliRuntime:
                         stream_callback(text_delta)
                     except Exception:
                         pass
+
         return {
             "result": (result_text or delta_text).strip(),
             "usage": usage,
@@ -1590,6 +1728,8 @@ class ClaudeCliRuntime:
         session_id: str | None,
         tool_names_by_id: dict[str, str],
     ) -> list[dict[str, Any]]:
+        if _is_internal_claude_cli_transcript_event(event):
+            return []
         message = event.get("message")
         if not isinstance(message, dict):
             return []
@@ -1668,6 +1808,8 @@ class ClaudeCliRuntime:
         return ""
 
     def _extract_text_delta(self, event: dict[str, Any]) -> str:
+        if _is_internal_claude_cli_transcript_event(event):
+            return ""
         delta = event.get("delta")
         if isinstance(delta, dict):
             if isinstance(delta.get("text"), str):

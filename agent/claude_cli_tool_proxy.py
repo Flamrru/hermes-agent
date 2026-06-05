@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -23,17 +24,60 @@ from tools.thread_context import propagate_context_to_thread
 
 logger = logging.getLogger(__name__)
 
+_DATA_IMAGE_RE = re.compile(r"data:image/[^;\s]+;base64,[A-Za-z0-9+/=\s]+")
+_IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
+_TEXT_PART_TYPES = {"text", "input_text", "output_text"}
+
+
+def _strip_data_image_text(text: Any) -> str:
+    return _DATA_IMAGE_RE.sub("[image omitted]", str(text if text is not None else ""))
+
+
+def _content_list_text_fallback(parts: list[Any]) -> str:
+    chunks: list[str] = []
+    omitted_images = 0
+    for item in parts:
+        if isinstance(item, str):
+            value = _strip_data_image_text(item).strip()
+            if value:
+                chunks.append(value)
+            continue
+        if not isinstance(item, dict):
+            continue
+        part_type = str(item.get("type") or "")
+        if part_type in _TEXT_PART_TYPES:
+            value = _strip_data_image_text(item.get("text") or item.get("content") or "").strip()
+            if value:
+                chunks.append(value)
+            continue
+        if part_type in _IMAGE_PART_TYPES:
+            omitted_images += 1
+            continue
+        try:
+            value = _strip_data_image_text(json.dumps(item, ensure_ascii=False))
+        except Exception:
+            value = _strip_data_image_text(item)
+        if value.strip():
+            chunks.append(value.strip())
+    if omitted_images:
+        chunks.append(
+            f"[{omitted_images} image attachment omitted from Claude CLI MCP text result]"
+        )
+    return "\n".join(chunks).strip() or "[multimodal tool result omitted]"
+
 
 def _result_text(value: Any) -> str:
     if isinstance(value, str):
-        return value
+        return _strip_data_image_text(value)
+    if isinstance(value, list):
+        return _content_list_text_fallback(value)
     try:
-        return _multimodal_text_summary(value)
+        return _strip_data_image_text(_multimodal_text_summary(value))
     except Exception:
         try:
-            return json.dumps(value, ensure_ascii=False)
+            return _strip_data_image_text(json.dumps(value, ensure_ascii=False))
         except Exception:
-            return str(value)
+            return _strip_data_image_text(value)
 
 
 def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:

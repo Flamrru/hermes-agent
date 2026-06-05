@@ -15,7 +15,7 @@ import {
 } from '@/store/composer'
 import { notify, notifyError } from '@/store/notifications'
 
-import type { ImageDetachResponse } from '../../types'
+import type { ImageDetachResponse, ImageUploadResponse } from '../../types'
 
 const IMAGE_EXTENSION_PATTERN = /\.(png|jpe?g|gif|webp|bmp|tiff?|svg|ico)$/i
 
@@ -34,6 +34,17 @@ function blobExtension(blob: Blob): string {
   const mime = normalize(blob.type.split(';')[0])
 
   return BLOB_MIME_EXTENSION[mime] || '.png'
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  const chunkSize = 0x8000
+
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize))
+  }
+
+  return btoa(binary)
 }
 
 export function isImagePath(filePath: string): boolean {
@@ -420,7 +431,22 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
       try {
         const buffer = await blob.arrayBuffer()
         const data = new Uint8Array(buffer)
-        const savedPath = await window.hermesDesktop?.saveImageBuffer(data, blobExtension(blob))
+        const ext = blobExtension(blob)
+        let savedPath = ''
+
+        if (window.hermesDesktop?.saveImageBuffer) {
+          savedPath = await window.hermesDesktop.saveImageBuffer(data, ext)
+        }
+
+        if (!savedPath) {
+          const uploaded = await requestGateway<ImageUploadResponse>('image.upload', {
+            base64: bytesToBase64(data),
+            ext,
+            mime: blob.type || 'image/png'
+          })
+
+          savedPath = uploaded.path || ''
+        }
 
         if (!savedPath) {
           notify({ kind: 'error', title: copy.imageAttach, message: copy.imageWriteFailed })
@@ -435,7 +461,7 @@ export function useComposerActions({ activeSessionId, currentCwd, requestGateway
         return false
       }
     },
-    [attachImagePath, copy.imageAttach, copy.imageAttachFailed, copy.imageWriteFailed]
+    [attachImagePath, copy.imageAttach, copy.imageAttachFailed, copy.imageWriteFailed, requestGateway]
   )
 
   const pickImages = useCallback(async () => {

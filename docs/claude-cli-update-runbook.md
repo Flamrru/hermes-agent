@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-02, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-04, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -31,6 +31,59 @@ the detailed chronology below, but do not duplicate it here.
   `state.db` as observed `claude-cli:*` rows for audit/session_search, but are
   not replayed into the next Claude CLI prompt because Claude CLI owns the
   resume transcript.
+- Image bridge behavior fixed 2026-06-05:
+  - Existing Claude CLI image hydration remains correct: structured image parts
+    are materialized to files and passed as `@/absolute/path`, not raw base64.
+  - A TUI/Desktop-Web `@file:/Users/.../Downloads/...png` reference from a
+    remote MacBook can be blocked as outside the Mac Mini workspace. That means
+    the main Claude CLI turn logs `cli_images=0`; the image was not transported
+    as an attachment.
+  - Remote browser/Desktop-Web clipboard images now have a byte-upload fallback
+    to Gateway `image.upload`, then flow through the existing `image.attach`
+    path from the Mac Mini filesystem.
+  - `vision_analyze` keeps native multimodal tool results for native API
+    providers, but the Claude CLI main runtime is forced through the auxiliary
+    text path. The Claude-CLI parent tool proxy also strips any future
+    `data:image` text result before it can enter Claude Code history.
+- Open context/compaction parity gap found and patched on 2026-06-04:
+  - Claude Code CLI auto-compacted two routed live sessions before Hermes
+    compressed them. The CLI injected `isCompactSummary: true` /
+    `isVisibleInTranscriptOnly: true` transcript-handoff messages into
+    `~/.claude/projects/.../*.jsonl`, and one compact summary leaked into
+    Telegram streaming.
+  - Observed compact events happened around 164K-167K visible cached-context
+    tokens in the routed Hermes Claude CLI sessions, but this must not be
+    treated as proof that Claude CLI Opus 4.8 only has a 200K window. Direct
+    Claude Code CLI with Opus 1M can run much longer before compaction.
+  - Hermes currently resolves `claude-opus-4-8` as 1M. Keep that model metadata
+    unless a route-specific repro proves the Hermes headless Claude CLI path
+    really has a lower effective limit.
+  - Claude Code's documented long-context selector is the `[1m]` suffix, not an
+    Anthropic API beta header for this first-party CLI route. The bridge now
+    normalizes Opus 4.6/4.7/4.8 full model IDs to
+    `claude-opus-4-{6,7,8}[1m]` unless `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` is
+    set in the Hermes process environment. Existing bare-Opus bindings are
+    invalidated by runtime contract
+    `system-prompt-v4-native-tools-disabled-opus-1m`.
+  - Claude Code internal compact/sidechain transcript events are filtered from
+    live streaming, final text fallback, and shadow tool-event ingestion. Bound
+    CLI sessions whose JSONL already contains `isCompactSummary`,
+    `isVisibleInTranscriptOnly`, `Conversation compacted`, or `agent-acompact`
+    are treated as stale and restarted fresh. If a new CLI session compacts
+    during the call, its binding is not saved.
+  - Claude CLI usage normalization now handles `api_mode=claude_cli` before the
+    generic Anthropic branch. Claude Code's `input_tokens` bucket stays the
+    non-cache input count, while
+    `prompt_tokens_details.cached_tokens/cache_write_tokens` are counted as
+    cache read/write buckets in Hermes state/logs instead of showing
+    `in=0 out=0 total=0`.
+  - TUI/dashboard auto-title now passes `main_runtime` into `maybe_auto_title()`
+    like Gateway/Telegram, so Claude-CLI main sessions keep the Haiku/title
+    override instead of resolving `auto` back to main Opus.
+  - Still verify live after Gateway restart: request logs should show
+    `model=claude-opus-4-8[1m]`, normal follow-ups should keep
+    `mode=resume`/`delta_messages=1`, and token logs should show real
+    cache-read/cache-write buckets.
 - Built-in Hermes memory is callable and writes to `~/.hermes/memories`.
   Memory-full is expected bounded-memory behavior; failed adds return
   `current_entries`, recovery guidance, and next actions so the model can
@@ -110,18 +163,22 @@ agent/claude_cli_runtime.py
 agent/claude_cli_client.py
 agent/claude_cli_tool_proxy.py
 agent/chat_completion_helpers.py
+agent/usage_pricing.py
 agent/auxiliary_client.py
 agent/title_generator.py
 run_agent.py
 gateway/run.py
 gateway/smoke_control.py
+tui_gateway/server.py
 mcp_tools_serve.py
 .gitignore
 tests/agent/test_claude_cli_runtime.py
+tests/agent/test_usage_pricing.py
 tests/gateway/test_smoke_control.py
 tests/agent/test_auxiliary_client.py
 tests/agent/test_title_generator.py
 tests/gateway/test_title_failure_callback.py
+tests/test_tui_gateway_server.py
 tests/run_agent/test_background_review.py
 tests/run_agent/test_memory_nudge_counter_hydration.py
 tests/run_agent/test_run_agent.py
@@ -145,10 +202,18 @@ Claude CLI session behavior:
   `--system-prompt`, not as `--append-system-prompt`. Appending leaves Claude
   Code's own identity dominant and breaks Hermes API parity on identity
   questions.
+- Opus 4.6/4.7/4.8 full model IDs routed through Claude CLI should include the
+  documented `[1m]` suffix unless 1M is deliberately disabled for the Hermes
+  process. Do not use Anthropic API beta headers for this first-party CLI
+  route.
 - Do not use `--append-system-prompt-file` unless the installed Claude CLI
   documents/supports it again.
 - Follow-up turns in the same Hermes session must use `mode=resume`.
 - Normal follow-up turns should send `delta_messages=1`.
+- Hermes must compact/rotate Claude CLI sessions before Claude Code's own
+  internal auto-compact takes over. Claude Code `isCompactSummary` /
+  `isVisibleInTranscriptOnly` transcript handoffs are not Hermes context
+  summaries and must not be streamed or replayed as visible assistant text.
 - If the Claude CLI prompt contract changes, bump the runtime contract version
   so old Claude CLI sessions are not resumed with stale identity/tool behavior.
 - `/new` must cause the next turn to be fresh, then later turns resume that new CLI session.
@@ -169,6 +234,17 @@ Image and browser vision behavior:
 - Claude CLI prompt should receive image refs as `@/absolute/path/to/image.png`.
 - Logs for browser vision should show `cli_images=1`.
 - `prompt_chars` for vision should stay small, not hundreds of thousands.
+- Remote Desktop-Web / browser clipboard images must upload bytes to the
+  Gateway or be saved by the Electron bridge before submit. A client-local
+  filesystem path from another Mac must not be treated as an available image on
+  the Mac Mini.
+- Gateway `image.upload` is intentionally sessionless: it only writes uploaded
+  browser bytes to `~/.hermes/images` and returns the server-local path. The
+  normal per-session attachment still happens later through `image.attach`.
+- Claude-CLI MCP tool results must never return raw `data:image/...base64` as
+  text. If a Hermes tool produces a multimodal image envelope under the bridge,
+  return a bounded text fallback or route through an auxiliary/text analysis
+  path.
 
 Auxiliary behavior:
 
@@ -179,6 +255,9 @@ Auxiliary behavior:
   should not spend Opus Max quota. The title generator locally downgrades that
   background title call to Claude CLI Haiku while keeping normal Hermes `auto`
   behavior for non-Claude-CLI agents.
+- All auto-title entry points must pass `main_runtime` into `maybe_auto_title()`;
+  otherwise the auxiliary router can resolve `auto` back to main Opus 4.8,
+  especially in TUI/dashboard paths.
 - Title generation failures for Claude CLI sessions must not be sent back into
   Telegram as user-visible error messages. They may be logged, but chat output
   should stay clean.
@@ -242,8 +321,10 @@ Run focused tests:
 ```bash
 venv/bin/python -m pytest -n0 \
   tests/agent/test_claude_cli_runtime.py \
+  tests/agent/test_usage_pricing.py \
   tests/agent/test_auxiliary_client.py \
   tests/agent/test_title_generator.py \
+  tests/test_tui_gateway_server.py::test_prompt_submit_auto_titles_session_on_complete \
   tests/gateway/test_smoke_control.py \
   tests/gateway/test_title_failure_callback.py \
   tests/test_mcp_tools_serve.py \
@@ -680,7 +761,7 @@ Interpretation:
 
 - Disable Claude Code native tools and slash commands (`--tools ""`,
   `--disable-slash-commands`).
-- Runtime contract `system-prompt-v3-native-tools-disabled`.
+- Runtime contract `system-prompt-v4-native-tools-disabled-opus-1m`.
 - Hermes `memory` callable through the Claude CLI MCP bridge.
 - Background-review Claude CLI runtime restricted to memory/skill tools.
 - Corresponding tests and docs.
@@ -784,7 +865,7 @@ Post-rebase invariants checked:
 - Claude CLI command still enforces `--tools ""` and
   `--disable-slash-commands`.
 - Claude CLI MCP still uses `--allowedTools mcp__hermes__*`.
-- Runtime contract remains `system-prompt-v3-native-tools-disabled`.
+- Runtime contract remains `system-prompt-v4-native-tools-disabled-opus-1m`.
 - Hermes `memory` remains callable through the Claude CLI MCP bridge.
 - Background-review Claude CLI runtime still narrows enabled tools to the
   memory/skills whitelist.

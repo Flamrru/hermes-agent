@@ -22,6 +22,17 @@ def test_normalize_claude_cli_model_strips_anthropic_prefix_and_dots():
     assert _normalize_claude_cli_model("anthropic/claude-sonnet-4.6") == "claude-sonnet-4-6"
 
 
+def test_normalize_claude_cli_model_enables_opus_1m_context(monkeypatch):
+    assert (
+        _normalize_claude_cli_model("anthropic/claude-opus-4.8")
+        == "claude-opus-4-8[1m]"
+    )
+    assert _normalize_claude_cli_model("claude-opus-4-8[1m]") == "claude-opus-4-8[1m]"
+
+    monkeypatch.setenv("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
+    assert _normalize_claude_cli_model("anthropic/claude-opus-4.8") == "claude-opus-4-8"
+
+
 def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}
@@ -194,6 +205,50 @@ def test_runtime_streams_claude_cli_stdout_without_duplicate_final_parse(tmp_pat
 
     assert streamed == ["Ich prüfe", " die Datei", None, ". Fertig."]
     assert response.choices[0].message.content == "Ich prüfe die Datei. Fertig."
+
+
+def test_runtime_filters_claude_cli_compact_summary_from_stream(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    compact_text = (
+        "This session is being continued from a previous conversation that ran out of context. "
+        "Do not show this."
+    )
+    stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "isVisibleInTranscriptOnly": True,
+                    "message": {"content": [{"type": "text", "text": compact_text}]},
+                }
+            ),
+            '{"type":"assistant","message":{"content":[{"type":"text","text":"Sichtbar"}]}}',
+            '{"type":"result","result":"Sichtbar","session_id":"sess-compact"}',
+            "",
+        ]
+    )
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        callback = kwargs.get("stdout_line_callback")
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "weiter"}],
+            tools=[],
+            stream_callback=streamed.append,
+        )
+
+    assert compact_text not in "".join(str(chunk) for chunk in streamed)
+    assert streamed == ["Sichtbar"]
+    assert response.choices[0].message.content == "Sichtbar"
 
 
 def test_run_subprocess_streams_stdout_before_process_exit(tmp_path):
@@ -765,6 +820,80 @@ def test_runtime_old_native_tool_contract_starts_fresh_session(tmp_path, monkeyp
     assert "second" in calls[0]["input"]
 
 
+def test_runtime_compacted_binding_starts_fresh_session(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    (claude_session_dir / "old-sess.jsonl").write_text(
+        '{"type":"user","isCompactSummary":true,'
+        '"isVisibleInTranscriptOnly":true,'
+        '"message":{"content":[{"type":"text","text":"This session is being continued from a previous conversation that ran out of context."}]}}\n',
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"},
+    ]
+    runtime._save_binding(
+        {
+            "session_id": "old-sess",
+            "sent_message_count": 2,
+            "prefix_hash": runtime._messages_hash(messages[:2]),
+            "context_hash": runtime._context_hash(model="sonnet", messages=messages, tools=[]),
+            "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="sonnet", messages=messages, tools=[])
+
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "first" in calls[0]["input"]
+    assert "second" in calls[0]["input"]
+    assert "fresh_reason=binding_compacted" in caplog.text
+
+
+def test_runtime_does_not_save_binding_when_new_session_compacted(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+
+    def fake_run(cmd, **kwargs):
+        del cmd, kwargs
+        (claude_session_dir / "fresh-sess.jsonl").write_text(
+            '{"type":"system","content":"Conversation compacted"}\n',
+            encoding="utf-8",
+        )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
+
+    assert runtime._load_binding() == {}
+
+
 def test_runtime_context_change_still_resumes_session(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     calls = []
@@ -1002,7 +1131,7 @@ def test_runtime_model_switch_passes_requested_model_on_resume(tmp_path, monkeyp
         )
 
     assert calls[0]["cmd"][calls[0]["cmd"].index("--model") + 1] == "claude-sonnet-4-6"
-    assert calls[1]["cmd"][calls[1]["cmd"].index("--model") + 1] == "claude-opus-4-7"
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--model") + 1] == "claude-opus-4-7[1m]"
     assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-1"
 
 

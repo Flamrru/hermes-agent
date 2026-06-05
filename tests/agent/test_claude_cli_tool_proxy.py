@@ -74,6 +74,55 @@ def test_parent_tool_proxy_rejects_unknown_tools():
     assert "does not exist" in result["error"]
 
 
+def test_parent_tool_proxy_omits_multimodal_base64_text_results():
+    class FakeAgent:
+        valid_tool_names = {"vision_analyze"}
+        _session_messages = []
+        session_id = "sess-1"
+
+        def _execute_tool_calls(self, assistant_message, messages, effective_task_id):
+            call = assistant_message.tool_calls[0]
+            messages.append(
+                {
+                    "role": "tool",
+                    "name": call.function.name,
+                    "tool_call_id": call.id,
+                    "content": [
+                        {"type": "text", "text": "Image text fallback"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AAAA"},
+                        },
+                    ],
+                }
+            )
+
+    with ClaudeCliParentToolProxy(FakeAgent(), task_id="task-1") as proxy:
+        payload = json.dumps(
+            {
+                "name": "vision_analyze",
+                "arguments": {"image_url": "/tmp/x.png", "question": "?"},
+                "tool_call_id": "toolu_vision",
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            proxy.url + "/call",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {proxy.token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.loads(response.read().decode("utf-8"))
+
+    assert body["ok"] is True
+    assert "Image text fallback" in body["result"]
+    assert "data:image" not in body["result"]
+    assert "image attachment omitted" in body["result"]
+
+
 def test_interruptible_claude_cli_call_passes_parent_proxy_to_runtime():
     from agent import chat_completion_helpers as h
 

@@ -2284,6 +2284,8 @@ def clear_runtime_main() -> None:
 
 def _read_main_api_mode() -> str:
     """Read the user's configured main provider API mode from config.yaml."""
+    if _RUNTIME_MAIN_API_MODE:
+        return _RUNTIME_MAIN_API_MODE.strip().lower()
     try:
         from hermes_cli.config import load_config
         cfg = load_config()

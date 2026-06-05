@@ -41,6 +41,12 @@ export interface FileAttachResponse {
   name?: string
 }
 
+export interface ImageUploadResponse {
+  uploaded?: boolean
+  path?: string
+  message?: string
+}
+
 export interface SlashExecResponse {
   output?: string
   warning?: string
