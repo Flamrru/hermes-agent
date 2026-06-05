@@ -588,3 +588,10 @@ Open findings to fix or decide:
      uploading the image attachment's preview/data URL or Electron-readable
      local file to Gateway first. This covers stale Composer attachments that
      were already holding a MacBook-local path.
+   - Operational follow-up:
+     the MacBook Desktop app was updated, but the Mac Mini dashboard process on
+     port 9119 was still the old `hermes dashboard` instance from the previous
+     day. That stale `/api/ws` handler returned `unknown method: image.upload`.
+     Restarting `com.hermes.dashboard` loaded the current method table; a live
+     WebSocket RPC to `image.upload` then returned `uploaded=True` and wrote the
+     file under `/Users/dio/.hermes/images`.

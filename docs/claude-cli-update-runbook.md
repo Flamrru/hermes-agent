@@ -257,6 +257,11 @@ Image and browser vision behavior:
 - Gateway `image.upload` is intentionally sessionless: it only writes uploaded
   browser bytes to `~/.hermes/images` and returns the server-local path. The
   normal per-session attachment still happens later through `image.attach`.
+- After changing Desktop/Gateway RPCs, restart the dashboard service that owns
+  `/api/ws` (`com.hermes.dashboard` on Dio's Mac Mini). A stale
+  `hermes dashboard --port 9119` process will keep old method tables and can
+  surface `unknown method: image.upload` even when the source and Desktop app
+  are already updated.
 - Claude-CLI MCP tool results must never return raw `data:image/...base64` as
   text. If a Hermes tool produces a multimodal image envelope under the bridge,
   return a bounded text fallback or route through an auxiliary/text analysis
