@@ -251,6 +251,50 @@ def test_runtime_filters_claude_cli_compact_summary_from_stream(tmp_path, monkey
     assert response.choices[0].message.content == "Sichtbar"
 
 
+def test_runtime_strips_legacy_hermes_invoke_markup_from_prompt_stream_and_final(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+    leaked = (
+        'Ich schaue nach.\n\n<invoke name="hermes:bash">\n'
+        '<parameter name="command">ls -la</parameter>\n'
+        "</invoke>"
+    )
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": leaked}]}}),
+            json.dumps({"type": "result", "result": leaked, "session_id": "sess-legacy"}),
+            "",
+        ]
+    )
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        captured["input"] = kwargs.get("input") or ""
+        callback = kwargs.get("stdout_line_callback")
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": leaked},
+                {"role": "user", "content": "second"},
+            ],
+            tools=[],
+            stream_callback=streamed.append,
+        )
+
+    assert "<invoke" not in captured["input"]
+    assert "<parameter" not in captured["input"]
+    assert streamed == ["Ich schaue nach.\n"]
+    assert response.choices[0].message.content == "Ich schaue nach."
+
+
 def test_run_subprocess_streams_stdout_before_process_exit(tmp_path):
     script = tmp_path / "emit_stream.py"
     script.write_text(
@@ -869,7 +913,53 @@ def test_runtime_compacted_binding_starts_fresh_session(tmp_path, monkeypatch, c
     assert "--session-id" in calls[0]["cmd"]
     assert "first" in calls[0]["input"]
     assert "second" in calls[0]["input"]
-    assert "fresh_reason=binding_compacted" in caplog.text
+    assert "fresh_reason=binding_stale_transcript_marker" in caplog.text
+
+
+def test_runtime_legacy_invoke_binding_starts_fresh_session(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    (claude_session_dir / "old-sess.jsonl").write_text(
+        '{"type":"assistant","message":{"content":[{"type":"text",'
+        '"text":"<invoke name=\\"hermes:bash\\"><parameter name=\\"command\\">pwd</parameter></invoke>"}]}}\n',
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"},
+    ]
+    runtime._save_binding(
+        {
+            "session_id": "old-sess",
+            "sent_message_count": 2,
+            "prefix_hash": runtime._messages_hash(messages[:2]),
+            "context_hash": runtime._context_hash(model="sonnet", messages=messages, tools=[]),
+            "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="sonnet", messages=messages, tools=[])
+
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "fresh_reason=binding_stale_transcript_marker" in caplog.text
 
 
 def test_runtime_does_not_save_binding_when_new_session_compacted(tmp_path, monkeypatch):

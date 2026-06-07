@@ -31,6 +31,11 @@ the detailed chronology below, but do not duplicate it here.
   `state.db` as observed `claude-cli:*` rows for audit/session_search, but are
   not replayed into the next Claude CLI prompt because Claude CLI owns the
   resume transcript.
+- Legacy visible Hermes XML tool markup such as
+  `<invoke name="hermes:bash">...</invoke>` is not a real MCP tool call. The
+  Claude CLI bridge strips that obsolete markup from assistant history and
+  visible stream/final text, and treats CLI JSONL sessions containing it as
+  stale so future turns restart cleanly instead of imitating the bad format.
 - Image bridge behavior fixed 2026-06-05:
   - Existing Claude CLI image hydration remains correct: structured image parts
     are materialized to files and passed as `@/absolute/path`, not raw base64.

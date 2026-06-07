@@ -69,6 +69,24 @@ _CLAUDE_CLI_COMPACT_MARKERS = (
     "agent-acompact",
     _CLAUDE_CLI_COMPACT_TEXT_PREFIX,
 )
+_CLAUDE_CLI_STALE_TRANSCRIPT_MARKERS = (
+    *_CLAUDE_CLI_COMPACT_MARKERS,
+    '<invoke name="hermes:',
+    "<invoke name='hermes:",
+    '<invoke name=\\"hermes:',
+    "<invoke name=\\'hermes:",
+)
+_LEGACY_HERMES_INVOKE_BLOCK_RE = re.compile(
+    r"\s*<invoke\s+name=(?P<quote>['\"])hermes:[^'\"]+(?P=quote)\s*>.*?</invoke>\s*",
+    re.DOTALL,
+)
+_LEGACY_HERMES_INVOKE_TAIL_RE = re.compile(
+    r"\s*<invoke\s+name=(?P<quote>['\"])hermes:[^'\"]+(?P=quote)\s*>.*\Z",
+    re.DOTALL,
+)
+_LEGACY_HERMES_MALFORMED_NOTICE_RE = re.compile(
+    r"(?m)^\s*Your tool call was malformed and could not be parsed\. Please retry\.\s*$"
+)
 _CLAUDE_CLI_EFFORT_MAP = {
     "minimal": "low",
     "low": "low",
@@ -172,6 +190,24 @@ def _is_truthy_event_flag(value: Any) -> bool:
 def _looks_like_claude_cli_compact_summary_text(text: Any) -> bool:
     value = str(text or "").strip()
     return bool(value and value.startswith(_CLAUDE_CLI_COMPACT_TEXT_PREFIX))
+
+
+def _strip_legacy_hermes_tool_markup(text: Any) -> str:
+    """Remove obsolete visible Hermes XML tool syntax from Claude CLI text.
+
+    Native Hermes tools reach Claude CLI as structured MCP tools. If older
+    transcript text contains ``<invoke name="hermes:...">`` blocks, Claude can
+    imitate that obsolete markup as assistant text instead of using MCP. Strip
+    only the legacy assistant-visible markup; user prompts are left untouched by
+    callers that choose where to apply this helper.
+    """
+    value = str(text or "")
+    if not value:
+        return ""
+    value = _LEGACY_HERMES_INVOKE_BLOCK_RE.sub("\n", value)
+    value = _LEGACY_HERMES_INVOKE_TAIL_RE.sub("", value)
+    value = _LEGACY_HERMES_MALFORMED_NOTICE_RE.sub("", value)
+    return re.sub(r"\n{3,}", "\n\n", value)
 
 
 def _is_internal_claude_cli_transcript_event(event: dict[str, Any]) -> bool:
@@ -495,6 +531,8 @@ def _messages_to_prompt(
         if role == "system":
             continue
         content = _content_to_text(msg.get("content"), image_hydrator=image_hydrator).strip()
+        if role == "assistant":
+            content = _strip_legacy_hermes_tool_markup(content).strip()
         if not content:
             continue
         if role == "assistant":
@@ -650,7 +688,7 @@ class ClaudeCliRuntime:
         binding = self._load_binding()
         sent_count = int(binding.get("sent_message_count") or 0) if binding else 0
         binding_session_id = str(binding.get("session_id") or "") if binding else ""
-        binding_has_compact_marker = self._session_jsonl_has_compact_marker(binding_session_id)
+        binding_has_stale_marker = self._session_jsonl_has_stale_marker(binding_session_id)
         prefix_hash = (
             self._messages_hash(request_messages[:sent_count])
             if sent_count and sent_count <= len(request_messages)
@@ -662,7 +700,7 @@ class ClaudeCliRuntime:
             prefix_hash=prefix_hash,
             sent_count=sent_count,
             message_count=len(request_messages),
-            binding_compacted=binding_has_compact_marker,
+            binding_stale=binding_has_stale_marker,
         )
         context_changed = bool(binding and binding.get("context_hash") != context_hash)
         prefix_changed = bool(binding and binding.get("prefix_hash") != prefix_hash)
@@ -677,7 +715,7 @@ class ClaudeCliRuntime:
         can_resume = bool(
             binding
             and binding_session_id
-            and not binding_has_compact_marker
+            and not binding_has_stale_marker
             and binding.get("runtime_contract_version") == _RUNTIME_CONTRACT_VERSION
             and len(request_messages) > sent_count
         )
@@ -716,7 +754,7 @@ class ClaudeCliRuntime:
             "cli_effort=%s context_parts=%s binding_context_parts=%s "
             "context_part_changes=%s system_messages=%d system_chars=%d "
             "tool_defs=%d tool_schema_hash=%s tool_names_hash=%s binding_tool_names_hash=%s "
-            "tool_names_changed=%s binding_compacted=%s cwd=%s command=%s args_hash=%s",
+            "tool_names_changed=%s binding_stale=%s cwd=%s command=%s args_hash=%s",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -751,7 +789,7 @@ class ClaudeCliRuntime:
             _short_hash(tool_names_hash),
             _short_hash(binding_tool_names_hash),
             tool_names_changed,
-            binding_has_compact_marker,
+            binding_has_stale_marker,
             self.cwd,
             self.command,
             _short_hash(context_hash_parts["args"]),
@@ -771,8 +809,8 @@ class ClaudeCliRuntime:
             parent_tool_proxy_url=parent_tool_proxy_url,
             parent_tool_proxy_token=parent_tool_proxy_token,
         )
-        session_has_compact_marker = self._session_jsonl_has_compact_marker(session_id or "")
-        if session_id and not session_has_compact_marker:
+        session_has_stale_marker = self._session_jsonl_has_stale_marker(session_id or "")
+        if session_id and not session_has_stale_marker:
             self._save_binding(
                 {
                     "session_id": session_id,
@@ -787,10 +825,10 @@ class ClaudeCliRuntime:
                     "updated_at": time.time(),
                 }
             )
-        elif session_id and session_has_compact_marker:
+        elif session_id and session_has_stale_marker:
             self._delete_binding()
             logger.warning(
-                "Claude CLI session contains compact marker; not saving binding "
+                "Claude CLI session contains stale transcript marker; not saving binding "
                 "session_id=%s session_key=%s",
                 session_id,
                 self.session_key,
@@ -800,7 +838,7 @@ class ClaudeCliRuntime:
         logger.info(
             "Claude CLI runtime response: session_id=%s prompt_tokens=%s "
             "completion_tokens=%s cached_tokens=%s cache_write_tokens=%s "
-            "session_jsonl_bytes=%s session_jsonl_mtime=%s session_compacted=%s",
+            "session_jsonl_bytes=%s session_jsonl_mtime=%s session_stale=%s",
             session_id or "",
             usage.get("prompt_tokens") if isinstance(usage, dict) else None,
             usage.get("completion_tokens") if isinstance(usage, dict) else None,
@@ -808,7 +846,7 @@ class ClaudeCliRuntime:
             usage.get("cache_write_tokens") if isinstance(usage, dict) else None,
             response_jsonl_bytes,
             response_jsonl_mtime,
-            session_has_compact_marker,
+            session_has_stale_marker,
         )
         return self._to_openai_response(output, model=normalized_model)
 
@@ -820,14 +858,14 @@ class ClaudeCliRuntime:
         prefix_hash: str,
         sent_count: int,
         message_count: int,
-        binding_compacted: bool = False,
+        binding_stale: bool = False,
     ) -> str:
         if not binding:
             return "no_binding"
         if not binding.get("session_id"):
             return "binding_missing_session_id"
-        if binding_compacted:
-            return "binding_compacted"
+        if binding_stale:
+            return "binding_stale_transcript_marker"
         if binding.get("runtime_contract_version") != _RUNTIME_CONTRACT_VERSION:
             return "runtime_contract_version_mismatch"
         if sent_count > message_count:
@@ -867,14 +905,14 @@ class ClaudeCliRuntime:
         except Exception:
             return None
 
-    def _session_jsonl_has_compact_marker(self, session_id: str) -> bool:
+    def _session_jsonl_has_stale_marker(self, session_id: str) -> bool:
         path = self._session_jsonl_path(session_id)
         if path is None:
             return False
         try:
             with path.open("r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
-                    if any(marker in raw_line for marker in _CLAUDE_CLI_COMPACT_MARKERS):
+                    if any(marker in raw_line for marker in _CLAUDE_CLI_STALE_TRANSCRIPT_MARKERS):
                         return True
         except Exception:
             return False
@@ -1192,23 +1230,27 @@ class ClaudeCliRuntime:
         if isinstance(delta, dict) and isinstance(delta.get("text"), str):
             current = self._extract_message_text(event)
             if current is not None:
-                state["last_message_text"] = current
-            return delta["text"]
+                return self._diff_live_message_text(current, state)
+            return _strip_legacy_hermes_tool_markup(delta["text"])
 
         current = self._extract_message_text(event)
         if current is not None:
-            previous = str(state.get("last_message_text") or "")
-            state["last_message_text"] = current
-            if not current or current == previous:
-                return ""
-            if previous and current.startswith(previous):
-                return current[len(previous):]
-            return current
+            return self._diff_live_message_text(current, state)
 
         content_block = event.get("content_block")
         if isinstance(content_block, dict) and isinstance(content_block.get("text"), str):
-            return content_block["text"]
+            return _strip_legacy_hermes_tool_markup(content_block["text"])
         return ""
+
+    def _diff_live_message_text(self, current: str, state: dict[str, Any]) -> str:
+        current = _strip_legacy_hermes_tool_markup(current)
+        previous = str(state.get("last_message_text") or "")
+        state["last_message_text"] = current
+        if not current or current == previous:
+            return ""
+        if previous and current.startswith(previous):
+            return current[len(previous):]
+        return current
 
     def _extract_message_text(self, event: dict[str, Any]) -> str | None:
         if _is_internal_claude_cli_transcript_event(event):
@@ -1219,11 +1261,11 @@ class ClaudeCliRuntime:
         content = message.get("content")
         if not isinstance(content, list):
             return None
-        return "".join(
+        return _strip_legacy_hermes_tool_markup("".join(
             part.get("text", "")
             for part in content
             if isinstance(part, dict) and isinstance(part.get("text"), str)
-        )
+        ))
 
     def _extract_tool_use_ids(self, event: dict[str, Any]) -> list[str]:
         message = event.get("message")
@@ -1698,14 +1740,14 @@ class ClaudeCliRuntime:
             event_type = str(event.get("type") or "")
             if event_type == "result" and isinstance(event.get("result"), str):
                 if not _looks_like_claude_cli_compact_summary_text(event["result"]):
-                    result_text = event["result"]
+                    result_text = _strip_legacy_hermes_tool_markup(event["result"])
                 continue
             if (
                 isinstance(event.get("result"), str)
                 and not result_text
                 and not _looks_like_claude_cli_compact_summary_text(event.get("result"))
             ):
-                result_text = event["result"]
+                result_text = _strip_legacy_hermes_tool_markup(event["result"])
             text_delta = self._extract_text_delta(event)
             if text_delta:
                 delta_text += text_delta
@@ -1815,19 +1857,19 @@ class ClaudeCliRuntime:
         delta = event.get("delta")
         if isinstance(delta, dict):
             if isinstance(delta.get("text"), str):
-                return delta["text"]
+                return _strip_legacy_hermes_tool_markup(delta["text"])
         message = event.get("message")
         if isinstance(message, dict):
             content = message.get("content")
             if isinstance(content, list):
-                return "".join(
+                return _strip_legacy_hermes_tool_markup("".join(
                     part.get("text", "")
                     for part in content
                     if isinstance(part, dict) and isinstance(part.get("text"), str)
-                )
+                ))
         content_block = event.get("content_block")
         if isinstance(content_block, dict) and isinstance(content_block.get("text"), str):
-            return content_block["text"]
+            return _strip_legacy_hermes_tool_markup(content_block["text"])
         return ""
 
     def _merge_usage(self, current: dict[str, int], raw: dict[str, Any]) -> dict[str, int]:
