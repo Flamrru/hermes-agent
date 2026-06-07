@@ -547,13 +547,16 @@ def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
         )
 
     assert events == [
-        ("tool.started", "terminal", "pwd", {"command": "pwd"}, {}),
+        ("tool.started", "terminal", "pwd", {"command": "pwd"}, {"source": "claude_cli_mcp"}),
         (
             "tool.activity",
             "terminal",
             "pwd",
             {"command": "pwd"},
-            {"description": "terminal command running (12s elapsed)"},
+            {
+                "description": "terminal command running (12s elapsed)",
+                "source": "claude_cli_mcp",
+            },
         ),
     ]
 

@@ -179,6 +179,7 @@ except (ValueError, TypeError):
 _WS_ORPHAN_REAP_GRACE_S = max(0.0, _ws_orphan_reap_grace)
 _DETAIL_SECTION_NAMES = ("thinking", "tools", "subagents", "activity")
 _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
+_RESUME_PICKER_DENIED_SOURCES = frozenset({"cron", "tool"})
 
 # ── Async RPC dispatch (#12546) ──────────────────────────────────────
 # A handful of handlers block the dispatcher loop in entry.py for seconds
@@ -2835,6 +2836,11 @@ def _session_verbose(sid: str) -> bool:
     return _session_tool_progress_mode(sid) == "verbose"
 
 
+def _is_resume_picker_session(row: dict) -> bool:
+    source = str((row or {}).get("source") or "").strip().lower()
+    return source not in _RESUME_PICKER_DENIED_SOURCES
+
+
 def _tool_progress_enabled(sid: str) -> bool:
     return _session_tool_progress_mode(sid) != "off"
 
@@ -2870,8 +2876,15 @@ def _persist_model_switch(result) -> None:
     from cli import save_config_value
 
     save_config_value("model.default", result.new_model)
-    save_config_value("model.provider", result.target_provider)
-    if result.base_url:
+    if result.api_mode == "claude_cli":
+        save_config_value("model.provider", "anthropic")
+        save_config_value("model.runtime", "claude-cli")
+        save_config_value("model.api_mode", "claude_cli")
+    else:
+        save_config_value("model.provider", result.target_provider)
+        save_config_value("model.runtime", None)
+        save_config_value("model.api_mode", None)
+    if result.base_url and result.api_mode != "claude_cli":
         save_config_value("model.base_url", result.base_url)
     else:
         # Clear any stale base_url when switching to a provider that doesn't use
@@ -3734,6 +3747,42 @@ def _on_tool_progress(
 ):
     if not _tool_progress_enabled(sid):
         return
+    if _kwargs.get("source") == "claude_cli_mcp" and name:
+        args = _args if isinstance(_args, dict) else {}
+        if event_type == "tool.started":
+            session = _sessions.get(sid)
+            seq = 0
+            if session is not None:
+                seq = int(session.get("claude_cli_progress_seq") or 0) + 1
+                session["claude_cli_progress_seq"] = seq
+            else:
+                seq = int(time.time() * 1000)
+            tool_call_id = f"claude_cli_mcp_{seq}"
+            if session is not None:
+                try:
+                    key = json.dumps([name, args], sort_keys=True, default=str)
+                except Exception:
+                    key = str(name)
+                queues = session.setdefault("claude_cli_progress_tool_ids", {})
+                queues.setdefault(key, []).append(tool_call_id)
+            _on_tool_start(sid, tool_call_id, name, args)
+            return
+        if event_type == "tool.completed":
+            session = _sessions.get(sid)
+            tool_call_id = ""
+            if session is not None:
+                try:
+                    key = json.dumps([name, args], sort_keys=True, default=str)
+                except Exception:
+                    key = str(name)
+                queues = session.setdefault("claude_cli_progress_tool_ids", {})
+                queued = queues.get(key) or []
+                if queued:
+                    tool_call_id = queued.pop(0)
+            if not tool_call_id:
+                tool_call_id = f"claude_cli_mcp_{int(time.time() * 1000)}"
+            _on_tool_complete(sid, tool_call_id, name, args, "")
+            return
     if event_type == "tool.started" and name:
         # `_on_tool_start` already emits the authoritative `tool.start` with
         # the stable tool id and args. Emitting another id-less progress row
@@ -5384,24 +5433,24 @@ def _(rid, params: dict) -> dict:
         return _db_unavailable_error(rid, code=5006)
     try:
         # Resume picker should surface human conversation sessions from every
-        # user-facing surface — CLI, TUI, all gateway platforms (including new
-        # ones not enumerated here), ACP adapter clients, webhook sessions,
-        # custom `HERMES_SESSION_SOURCE` values, and older installs with
-        # different source labels. We deny-list only the noisy internal
-        # sources (``tool`` sub-agent runs) rather than allow-listing a
-        # fixed set of platform names that goes stale whenever a new
-        # platform is added or a user names their own source.
-        deny = frozenset({"tool"})
+        # user-facing surface — CLI, TUI, gateway platforms, ACP adapter clients,
+        # webhook sessions, custom `HERMES_SESSION_SOURCE` values, and older
+        # installs with different source labels. We deny-list noisy internal
+        # sources rather than allow-listing a fixed set of platform names that
+        # goes stale whenever a new platform is added or a user names their own
+        # source. Cron runs are persisted for audit/search, but they are not
+        # resumable user chats and can otherwise bury old desktop/Telegram
+        # sessions in the picker.
 
         limit = int(params.get("limit", 200) or 200)
         # Over-fetch modestly so per-source filtering doesn't leave us
         # short; the compression-tip projection in ``list_sessions_rich``
         # can also merge rows.
-        fetch_limit = max(limit * 2, 200)
+        fetch_limit = max(limit * 5, 500)
         rows = [
             s
             for s in db.list_sessions_rich(source=None, limit=fetch_limit, order_by_last_active=True, compact_rows=True)
-            if (s.get("source") or "").strip().lower() not in deny
+            if _is_resume_picker_session(s)
         ][:limit]
         return _ok(
             rid,
@@ -5442,15 +5491,13 @@ def _(rid, params: dict) -> dict:
     if db is None:
         return _ok(rid, {"session_id": None})
     try:
-        deny = frozenset({"tool"})
         # Over-fetch by a generous bounded amount so heavy sub-agent
-        # users (lots of recent ``tool`` rows) don't get a false
+        # users (lots of recent ``tool``/``cron`` rows) don't get a false
         # "no eligible session" answer.  ``session.list`` uses a
         # similar over-fetch strategy.
-        rows = db.list_sessions_rich(source=None, limit=200, order_by_last_active=True, compact_rows=True)
+        rows = db.list_sessions_rich(source=None, limit=500, order_by_last_active=True, compact_rows=True)
         for row in rows:
-            src = (row.get("source") or "").strip().lower()
-            if src in deny:
+            if not _is_resume_picker_session(row):
                 continue
             return _ok(
                 rid,
@@ -8189,6 +8236,7 @@ def _(rid, params: dict) -> dict:
     session, err = _sess(params, rid)
     if err:
         return err
+    agent = session["agent"]
     # Safety net: if the turn's run thread is already gone but `running` stayed
     # stuck (a crash/desync that skipped the run loop's `finally`), force-clear it
     # so the session can't be permanently bricked at 4009 "session busy" — every
@@ -8199,11 +8247,16 @@ def _(rid, params: dict) -> dict:
     run_thread = session.get("_run_thread")
     run_thread_alive = run_thread is not None and run_thread.is_alive()
     should_interrupt = bool(session.get("running"))
-    if should_interrupt and hasattr(session["agent"], "interrupt"):
-        session["agent"].interrupt()
-    with session["history_lock"]:
-        session["_turn_cancel_requested"] = True
-        session["queued_prompt"] = None
+    if should_interrupt:
+        if hasattr(agent, "interrupt"):
+            agent.interrupt()
+        with session["history_lock"]:
+            session["_turn_cancel_requested"] = True
+            session["queued_prompt"] = None
+    elif hasattr(agent, "clear_interrupt"):
+        # A stale/idle stop click must not poison the next real prompt. The
+        # running path above still preserves normal in-flight interrupt parity.
+        agent.clear_interrupt()
     if not run_thread_alive:
         with session["history_lock"]:
             if session.get("running"):

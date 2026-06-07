@@ -167,6 +167,22 @@ def test_mcp_progress_event_writes_jsonl(monkeypatch, tmp_path):
     assert payload["args"] == {"command": "pwd"}
 
 
+def test_mcp_parent_proxy_progress_marks_events_as_proxied(monkeypatch, tmp_path):
+    progress_path = tmp_path / "progress.jsonl"
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH", str(progress_path))
+
+    mcp_tools_serve._emit_progress(
+        "tool.started",
+        "terminal",
+        {"command": "pwd"},
+        proxied=True,
+    )
+
+    payload = json.loads(progress_path.read_text(encoding="utf-8"))
+    assert payload["event"] == "tool.started"
+    assert payload["proxied"] is True
+
+
 def test_mcp_tool_activity_callback_writes_heartbeat_progress(monkeypatch, tmp_path):
     progress_path = tmp_path / "progress.jsonl"
     monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_PROGRESS_PATH", str(progress_path))

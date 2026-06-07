@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 from tools.vision_tools import (
@@ -26,6 +26,15 @@ from tools.vision_tools import (
 _TINY_PNG = base64.b64decode(
     b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
 )
+
+
+def _patch_handler_vision_analyze_tool(side_effect):
+    """Patch the handler's own module globals, even after sys.modules reloads."""
+    mock = MagicMock(side_effect=side_effect)
+    return mock, patch.dict(
+        _handle_vision_analyze.__globals__,
+        {"vision_analyze_tool": mock},
+    )
 
 
 # ─── _supports_media_in_tool_results ─────────────────────────────────────────
@@ -223,12 +232,11 @@ class TestHandleVisionAnalyzeFastPath:
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
         set_runtime_main("anthropic", "claude-opus-4-8", api_mode="claude_cli")
         try:
+            mock_aux, patch_aux = _patch_handler_vision_analyze_tool(_aux_sentinel)
             with patch(
                 "agent.image_routing.decide_image_input_mode",
                 return_value="native",
-            ), patch(
-                "tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel,
-            ) as mock_aux:
+            ), patch_aux:
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
                 result = asyncio.get_event_loop().run_until_complete(coro)
         finally:
@@ -249,7 +257,8 @@ class TestHandleVisionAnalyzeFastPath:
         from agent.auxiliary_client import set_runtime_main, clear_runtime_main
         set_runtime_main("openrouter", "qwen/qwen3-coder", api_mode="chat_completions")
         try:
-            with patch("tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel):
+            _mock_aux, patch_aux = _patch_handler_vision_analyze_tool(_aux_sentinel)
+            with patch_aux:
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
                 result = asyncio.get_event_loop().run_until_complete(coro)
         finally:
@@ -273,7 +282,8 @@ class TestHandleVisionAnalyzeFastPath:
             api_mode="chat_completions",
         )
         try:
-            with patch("tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel):
+            _mock_aux, patch_aux = _patch_handler_vision_analyze_tool(_aux_sentinel)
+            with patch_aux:
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
                 result = asyncio.get_event_loop().run_until_complete(coro)
         finally:
@@ -295,12 +305,11 @@ class TestHandleVisionAnalyzeFastPath:
             "brand-new-provider", "llava-v1.6", api_mode="chat_completions"
         )
         try:
+            mock_aux, patch_aux = _patch_handler_vision_analyze_tool(_aux_sentinel)
             with patch(
                 "hermes_cli.config.load_config",
                 return_value={"model": {"supports_vision": True}},
-            ), patch(
-                "tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel,
-            ) as mock_aux:
+            ), patch_aux:
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
                 result = asyncio.get_event_loop().run_until_complete(coro)
         finally:
@@ -322,15 +331,14 @@ class TestHandleVisionAnalyzeFastPath:
             "brand-new-provider", "llava-v1.6", api_mode="chat_completions"
         )
         try:
+            mock_aux, patch_aux = _patch_handler_vision_analyze_tool(_aux_sentinel)
             with patch(
                 "hermes_cli.config.load_config",
                 return_value={
                     "agent": {"image_input_mode": "text"},
                     "model": {"supports_vision": True},
                 },
-            ), patch(
-                "tools.vision_tools.vision_analyze_tool", side_effect=_aux_sentinel,
-            ) as mock_aux:
+            ), patch_aux:
                 coro = _handle_vision_analyze({"image_url": str(img), "question": "?"})
                 result = asyncio.get_event_loop().run_until_complete(coro)
         finally:

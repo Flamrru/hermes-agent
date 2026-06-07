@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -274,6 +275,35 @@ def _install_tool_activity_progress(name: str, arguments: dict[str, Any]):
     return _clear
 
 
+def _start_parent_proxy_progress_heartbeat(name: str, arguments: dict[str, Any]):
+    stop = threading.Event()
+    start = time.time()
+
+    def _heartbeat() -> None:
+        while not stop.wait(30.0):
+            elapsed = int(time.time() - start)
+            _emit_progress(
+                "tool.activity",
+                name,
+                arguments,
+                description=f"{name} running via Hermes parent tool proxy ({elapsed}s elapsed)",
+                proxied=True,
+            )
+
+    thread = threading.Thread(
+        target=_heartbeat,
+        name="hermes-parent-tool-proxy-progress",
+        daemon=True,
+    )
+    thread.start()
+
+    def _clear() -> None:
+        stop.set()
+        thread.join(timeout=1.0)
+
+    return _clear
+
+
 async def main() -> None:
     try:
         from mcp.server.lowlevel import NotificationOptions, Server
@@ -322,11 +352,12 @@ async def main() -> None:
 
         enabled_toolsets = _load_enabled_toolsets()
         disabled_toolsets = _load_disabled_toolsets()
-        if not use_parent_proxy:
+        if use_parent_proxy:
+            _emit_progress("tool.started", name, arguments, proxied=True)
+            clear_activity_progress = _start_parent_proxy_progress_heartbeat(name, arguments)
+        else:
             _emit_progress("tool.started", name, arguments)
             clear_activity_progress = _install_tool_activity_progress(name, arguments)
-        else:
-            clear_activity_progress = lambda: None
         start = time.time()
         is_error = False
         try:
@@ -352,7 +383,16 @@ async def main() -> None:
             result = {"error": f"Error executing tool '{name}': {exc}"}
         finally:
             clear_activity_progress()
-            if not use_parent_proxy:
+            if use_parent_proxy:
+                _emit_progress(
+                    "tool.completed",
+                    name,
+                    arguments,
+                    duration=time.time() - start,
+                    is_error=is_error,
+                    proxied=True,
+                )
+            else:
                 _emit_progress(
                     "tool.completed",
                     name,

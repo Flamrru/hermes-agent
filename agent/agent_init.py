@@ -443,6 +443,8 @@ def init_agent(
         "claude_cli",
     }:
         agent.api_mode = api_mode
+    elif agent.provider == "claude-cli" or agent._base_url_lower.startswith("claude-cli://"):
+        agent.api_mode = "claude_cli"
     elif agent.provider == "openai-codex":
         agent.api_mode = "codex_responses"
     elif agent.provider in {"xai", "xai-oauth"}:
@@ -473,6 +475,9 @@ def init_agent(
         agent.api_mode = "bedrock_converse"
     else:
         agent.api_mode = "chat_completions"
+
+    if agent.api_mode == "claude_cli" and agent.provider == "claude-cli":
+        agent.provider = "anthropic"
 
     # Eagerly warm the transport cache so import errors surface at init,
     # not mid-conversation.  Also validates the api_mode is registered.

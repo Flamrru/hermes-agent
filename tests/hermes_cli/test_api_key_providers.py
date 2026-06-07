@@ -731,12 +731,18 @@ class TestRuntimeProviderResolution:
 
         result = resolve_runtime_provider(requested="claude-cli")
 
-        assert result["provider"] == "claude-cli"
-        assert result["api_mode"] == "chat_completions"
+        assert result["provider"] == "anthropic"
+        assert result["api_mode"] == "claude_cli"
+        assert result["runtime"] == "claude-cli"
         assert result["api_key"] == "claude-cli"
-        assert result["base_url"] == "claude-cli://local"
+        assert result["base_url"] == ""
         assert result["command"] == "/usr/local/bin/claude"
         assert result["args"] == []
+
+    def test_claude_cli_provider_uses_native_cli_api_mode(self):
+        from hermes_cli.providers import determine_api_mode
+
+        assert determine_api_mode("claude-cli") == "claude_cli"
 
 
 # =============================================================================

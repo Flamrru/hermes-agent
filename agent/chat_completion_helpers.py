@@ -184,6 +184,81 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
     return preferences
 
 
+_NATIVE_IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+
+
+def _native_image_part_count(content: Any) -> int:
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        1
+        for part in content
+        if isinstance(part, dict)
+        and str(part.get("type") or "") in _NATIVE_IMAGE_PART_TYPES
+    )
+
+
+def _latest_user_native_image_count(api_messages: list) -> int:
+    """Return native image count on the current user turn, not old history."""
+    if not isinstance(api_messages, list):
+        return 0
+    for msg in reversed(api_messages):
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user":
+            return _native_image_part_count(msg.get("content"))
+    return 0
+
+
+def _tool_definition_name(tool: Any) -> str:
+    if isinstance(tool, dict):
+        fn = tool.get("function")
+        if isinstance(fn, dict):
+            return str(fn.get("name") or "")
+        return str(tool.get("name") or "")
+    fn = getattr(tool, "function", None)
+    if fn is not None:
+        return str(getattr(fn, "name", "") or "")
+    return str(getattr(tool, "name", "") or "")
+
+
+def _filter_tools_for_native_image_turn(agent, tools: Any, api_messages: list) -> Any:
+    """Avoid redundant vision tool calls when the main model sees the image.
+
+    Native image routing means the current user image is already in the main
+    provider request. In that case, advertising ``vision_analyze`` in the same
+    call invites the model to re-analyze the same pixels through an auxiliary
+    path, which is lower fidelity and hides the direct multimodal answer behind
+    an unnecessary Hermes tool call. Text fallback turns do not carry image
+    parts into this helper, so their ``vision_analyze`` path remains intact.
+    """
+    image_count = _latest_user_native_image_count(api_messages)
+    if image_count <= 0 or not isinstance(tools, list):
+        return tools
+
+    try:
+        supports_native_vision = bool(agent._model_supports_vision())
+    except Exception:
+        supports_native_vision = False
+    if not supports_native_vision:
+        return tools
+
+    filtered = [
+        tool for tool in tools
+        if _tool_definition_name(tool) != "vision_analyze"
+    ]
+    if len(filtered) == len(tools):
+        return tools
+
+    logger.info(
+        "%sNative image turn: suppressing vision_analyze for this main-model "
+        "request because %d image part(s) are attached natively",
+        getattr(agent, "log_prefix", ""),
+        image_count,
+    )
+    return filtered
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(os.getenv(name, str(default)))
@@ -456,7 +531,10 @@ def interruptible_api_call(agent, api_kwargs: dict):
     claude_cli_parent_tool_proxy_cm = None
     if agent.api_mode == "claude_cli":
         claude_cli_api_kwargs = dict(api_kwargs)
-        original_tool_progress_callback = claude_cli_api_kwargs.get("tool_progress_callback")
+        original_tool_progress_callback = (
+            claude_cli_api_kwargs.get("tool_progress_callback")
+            or getattr(agent, "tool_progress_callback", None)
+        )
 
         def _claude_cli_tool_progress_callback(
             event_type: str,
@@ -472,6 +550,8 @@ def interruptible_api_call(agent, api_kwargs: dict):
                 _touch_provider_activity(f"claude cli {event}: {name} — {detail[:160]}")
             else:
                 _touch_provider_activity(f"claude cli {event}: {name}")
+            if kwargs.get("proxied"):
+                return None
             if callable(original_tool_progress_callback):
                 return original_tool_progress_callback(
                     event_type, tool_name, preview, args, **kwargs
@@ -953,7 +1033,11 @@ def interruptible_api_call(agent, api_kwargs: dict):
 
 def build_api_kwargs(agent, api_messages: list) -> dict:
     """Build the keyword arguments dict for the active API mode."""
-    tools_for_api = agent.tools
+    tools_for_api = _filter_tools_for_native_image_turn(
+        agent,
+        agent.tools,
+        api_messages,
+    )
 
     if agent.api_mode == "claude_cli":
         return {

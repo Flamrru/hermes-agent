@@ -1898,8 +1898,13 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         agent._config_context_length = None
 
         # ── Swap core runtime fields ──
+        runtime_provider = (
+            "anthropic"
+            if api_mode == "claude_cli" and new_provider == "claude-cli"
+            else new_provider
+        )
         agent.model = new_model
-        agent.provider = new_provider
+        agent.provider = runtime_provider
         # Use the new base_url when provided. When it's empty AND the
         # provider is actually changing, do NOT fall back to the current
         # (old provider's) URL — that silently pairs the new provider label
@@ -1915,7 +1920,7 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         # an empty base_url (e.g. a credential-only refresh) is still fine
         # to keep the current URL. See #47828.
         old_norm_provider = (old_provider or "").strip().lower()
-        new_norm_provider = (new_provider or "").strip().lower()
+        new_norm_provider = (runtime_provider or "").strip().lower()
         if api_mode == "claude_cli":
             agent.base_url = ""
         elif base_url:
@@ -2017,7 +2022,7 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
             # Only fall back to ANTHROPIC_TOKEN when the provider is actually Anthropic.
             # Other anthropic_messages providers (MiniMax, Alibaba, etc.) must use their own
             # API key — falling back would send Anthropic credentials to third-party endpoints.
-            _is_native_anthropic = new_provider == "anthropic"
+            _is_native_anthropic = runtime_provider == "anthropic"
             effective_key = (api_key or agent.api_key or resolve_anthropic_token() or "") if _is_native_anthropic else (api_key or agent.api_key or "")
 
             # MiniMax OAuth: swap static string for a per-request callable token
@@ -2102,7 +2107,7 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     # ── Re-evaluate prompt caching ──
     agent._use_prompt_caching, agent._use_native_cache_layout = (
         agent._anthropic_prompt_cache_policy(
-            provider=new_provider,
+            provider=agent.provider,
             base_url=agent.base_url,
             api_mode=api_mode,
             model=new_model,

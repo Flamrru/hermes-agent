@@ -416,6 +416,13 @@ def _resolve_runtime_from_pool_entry(
     base_url = (getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or "").rstrip("/")
     api_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
     api_mode = "chat_completions"
+    if provider == "claude-cli":
+        from agent.claude_cli_runtime import build_claude_cli_runtime_config
+
+        return build_claude_cli_runtime_config(
+            requested_provider=requested_provider,
+            source="process",
+        )
     if provider == "anthropic":
         try:
             from agent.claude_cli_runtime import (
@@ -1881,7 +1888,21 @@ def resolve_runtime_provider(
                 "requested_provider": requested_provider,
             }
 
-    if provider in {"copilot-acp", "claude-cli"}:
+    if provider == "claude-cli":
+        creds = resolve_external_process_provider_credentials(provider)
+        return {
+            "provider": "anthropic",
+            "api_mode": "claude_cli",
+            "base_url": "",
+            "api_key": "claude-cli",
+            "command": creds.get("command", ""),
+            "args": list(creds.get("args") or []),
+            "runtime": "claude-cli",
+            "source": creds.get("source", "process"),
+            "requested_provider": requested_provider,
+        }
+
+    if provider == "copilot-acp":
         creds = resolve_external_process_provider_credentials(provider)
         return {
             "provider": provider,

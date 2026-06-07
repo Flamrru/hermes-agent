@@ -1607,13 +1607,15 @@ class ClaudeCliRuntime:
         preview = event.get("preview")
         if preview is not None:
             preview = str(preview)
-        kwargs = {}
+        kwargs = {"source": "claude_cli_mcp"}
         if "duration" in event:
             kwargs["duration"] = event.get("duration")
         if "description" in event:
             kwargs["description"] = event.get("description")
         if "is_error" in event:
             kwargs["is_error"] = event.get("is_error")
+        if "proxied" in event:
+            kwargs["proxied"] = event.get("proxied")
         try:
             callback(event_type, tool_name, preview, args, **kwargs)
         except Exception as exc:

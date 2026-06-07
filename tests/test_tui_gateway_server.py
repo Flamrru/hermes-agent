@@ -462,6 +462,32 @@ def test_tui_tool_output_risk_event_exposes_metadata_without_raw_output(monkeypa
     assert "result" not in events[0][2]
 
 
+def test_tui_bridges_claude_cli_mcp_progress_to_tool_events(monkeypatch):
+    events: list[tuple[str, str, dict]] = []
+    monkeypatch.setattr(
+        server, "_emit", lambda event_type, sid, payload: events.append((event_type, sid, payload))
+    )
+    monkeypatch.setitem(
+        server._sessions,
+        "claude-cli-progress",
+        {"tool_progress_mode": "all", "tool_started_at": {}},
+    )
+
+    server._on_tool_progress(
+        "claude-cli-progress", "tool.started", "terminal", "pwd",
+        {"command": "pwd"}, source="claude_cli_mcp",
+    )
+    server._on_tool_progress(
+        "claude-cli-progress", "tool.completed", "terminal", "pwd",
+        {"command": "pwd"}, source="claude_cli_mcp", duration=0.1,
+    )
+
+    assert [event[0] for event in events] == ["tool.start", "tool.complete"]
+    assert events[0][2]["name"] == "terminal"
+    assert events[0][2]["tool_id"] == events[1][2]["tool_id"]
+    assert events[1][2]["name"] == "terminal"
+
+
 def test_dispatch_rejects_non_object_request():
     resp = server.dispatch([])
 
@@ -6667,7 +6693,9 @@ def test_session_most_recent_returns_first_non_denied(monkeypatch):
     """Drops `tool` rows like session.list does, returns the first hit."""
 
     class _DB:
-        def list_sessions_rich(self, *, source=None, limit=200, order_by_last_active=False, compact_rows=False):
+        def list_sessions_rich(self, *, source=None, limit=500, order_by_last_active=False, compact_rows=False):
+            assert limit == 500
+            assert order_by_last_active is True
             return [
                 {"id": "tool-1", "source": "tool", "title": "noise", "started_at": 100},
                 {"id": "tui-1", "source": "tui", "title": "real", "started_at": 99},
@@ -6686,8 +6714,13 @@ def test_session_most_recent_returns_first_non_denied(monkeypatch):
 
 def test_session_most_recent_returns_null_when_only_tool_rows(monkeypatch):
     class _DB:
-        def list_sessions_rich(self, *, source=None, limit=200, order_by_last_active=False, compact_rows=False):
-            return [{"id": "tool-1", "source": "tool", "started_at": 1}]
+        def list_sessions_rich(self, *, source=None, limit=500, order_by_last_active=False, compact_rows=False):
+            assert limit == 500
+            assert order_by_last_active is True
+            return [
+                {"id": "cron-1", "source": "cron", "started_at": 2},
+                {"id": "tool-1", "source": "tool", "started_at": 1},
+            ]
 
     monkeypatch.setattr(server, "_get_db", lambda: _DB())
 

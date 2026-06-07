@@ -50,10 +50,15 @@ the detailed chronology below, but do not duplicate it here.
     fails with `image not found: /Users/<laptop-user>/...`, the Desktop
     submit path should upload the attachment preview/local bytes to
     `image.upload` and retry `image.attach` with the returned Mac Mini path.
+  - User-attached images should be shown to the active main model directly
+    whenever native image routing is available (`cli_images=1` for Claude CLI).
+    For that current image turn, do not advertise `vision_analyze` in the main
+    request; it is a fallback/tool path, not the first-choice path for user
+    attachments the main model can already see.
   - `vision_analyze` keeps native multimodal tool results for native API
-    providers, but the Claude CLI main runtime is forced through the auxiliary
-    text path. The Claude-CLI parent tool proxy also strips any future
-    `data:image` text result before it can enter Claude Code history.
+    providers, but the Claude CLI tool-result path is forced through the
+    auxiliary text path. The Claude-CLI parent tool proxy also strips any
+    future `data:image` text result before it can enter Claude Code history.
 - Remote Hermes Desktop on Dio's MacBook is deployable from the Mac Mini:
   - Use SSH alias `macbook` (`flamurrrustemi@100.64.172.55`), not the
     Tailscale device name `macbook-pro-3`.
@@ -80,6 +85,15 @@ the detailed chronology below, but do not duplicate it here.
     `[data-slot='aui_user-message-root']` CSS), and the custom TanStack
     virtualizer `scrollToFn` must apply `options.adjustments` so resized large
     code blocks do not jump the transcript.
+  - Desktop/TUI `session.interrupt` must only call `agent.interrupt()` while
+    the session is actually running. Idle stop/cancel events may clear stale
+    interrupt state, but must not poison the next real `prompt.submit` into an
+    immediate `interrupted_by_user` turn with `api_calls=0`.
+  - Desktop/TUI `session.list` / `session.most_recent` are resume-picker
+    surfaces, not audit feeds. They must keep resumable user chats from CLI,
+    TUI, Telegram, WhatsApp, etc., but deny noisy internal sources such as
+    `cron` and `tool` so scheduled runs do not bury older chats. Cron history
+    remains in `state.db` for audit/search.
 - Open context/compaction parity gap found and patched on 2026-06-04:
   - Claude Code CLI auto-compacted two routed live sessions before Hermes
     compressed them. The CLI injected `isCompactSummary: true` /
@@ -198,9 +212,13 @@ agent/claude_cli_runtime.py
 agent/claude_cli_client.py
 agent/claude_cli_tool_proxy.py
 agent/chat_completion_helpers.py
+agent/agent_init.py
+agent/agent_runtime_helpers.py
 agent/usage_pricing.py
 agent/auxiliary_client.py
 agent/title_generator.py
+hermes_cli/providers.py
+hermes_cli/runtime_provider.py
 run_agent.py
 gateway/run.py
 gateway/smoke_control.py
@@ -334,12 +352,20 @@ Hermes behavior:
   (`--tools ""` and `--disable-slash-commands`). Claude CLI is only the local
   model transport; filesystem/shell/browser actions must happen through Hermes
   MCP so Telegram/API tool progress and Hermes approvals remain authoritative.
+- Provider selection must not route `claude-cli` through the OpenAI-compatible
+  Chat Completions facade. `claude-cli`/`claude-code-cli` selections must resolve
+  to `api_mode=claude_cli` and run internally as Anthropic via Claude CLI runtime
+  so parent-tool-proxy, 1m context, resume/delta, title-generation, aux/vision,
+  and Hermes tool progress all use the same direct bridge path.
 - Built-in persistent memory (`memory`) must remain callable through the
   Claude CLI MCP bridge; background review forks should expose only memory/skill
   tools even if they keep the parent tool schema for prompt-cache parity.
 - Claude CLI MCP tool calls must bridge `tool.started`/`tool.completed` back
   into Hermes' existing `tool_progress_callback`, so Telegram/API-style tool
   progress stays visible without patching individual tools.
+- Parent-tool-proxy MCP progress is a liveness signal. It should be tagged as
+  proxied and must not be forwarded as a second visible tool event; the native
+  Hermes tool executor already emits the visible start/complete events.
 - Claude CLI `stream-json` stdout must be read live, not only after process
   exit. Visible assistant text deltas should flow into Hermes'
   `stream_delta_callback`, while tool-use boundaries should close the current

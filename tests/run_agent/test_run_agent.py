@@ -1724,6 +1724,77 @@ class TestBuildApiKwargs:
         assert kwargs["messages"] is messages
         assert kwargs["timeout"] == 1800.0
 
+    def test_native_image_turn_hides_vision_analyze_tool_for_main_call(self, agent):
+        agent.api_mode = "claude_cli"
+        agent.tools = _make_tool_defs("vision_analyze", "terminal")
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Read this image"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,QUFBQQ=="},
+                },
+            ],
+        }]
+
+        with patch.object(agent, "_model_supports_vision", return_value=True):
+            kwargs = agent._build_api_kwargs(messages)
+
+        assert [t["function"]["name"] for t in kwargs["tools"]] == ["terminal"]
+        assert [t["function"]["name"] for t in agent.tools] == [
+            "vision_analyze",
+            "terminal",
+        ]
+
+    def test_native_image_turn_keeps_vision_analyze_for_text_fallback(self, agent):
+        agent.api_mode = "claude_cli"
+        agent.tools = _make_tool_defs("vision_analyze", "terminal")
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Read this image"},
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,QUFBQQ==",
+                },
+            ],
+        }]
+
+        with patch.object(agent, "_model_supports_vision", return_value=False):
+            kwargs = agent._build_api_kwargs(messages)
+
+        assert [t["function"]["name"] for t in kwargs["tools"]] == [
+            "vision_analyze",
+            "terminal",
+        ]
+
+    def test_followup_without_new_image_keeps_vision_analyze_tool(self, agent):
+        agent.api_mode = "claude_cli"
+        agent.tools = _make_tool_defs("vision_analyze", "terminal")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Read this image"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,QUFBQQ=="},
+                    },
+                ],
+            },
+            {"role": "assistant", "content": "It is a form."},
+            {"role": "user", "content": "What was the first field?"},
+        ]
+
+        with patch.object(agent, "_model_supports_vision", return_value=True):
+            kwargs = agent._build_api_kwargs(messages)
+
+        assert [t["function"]["name"] for t in kwargs["tools"]] == [
+            "vision_analyze",
+            "terminal",
+        ]
+
     def test_public_moonshot_kimi_k2_5_omits_temperature(self, agent):
         """Kimi models should NOT have client-side temperature overrides.
 
@@ -6483,17 +6554,14 @@ def test_aiagent_uses_copilot_acp_client():
     assert mock_acp_client.call_args.kwargs["args"] == ["--acp", "--stdio"]
 
 
-def test_aiagent_uses_claude_cli_client(monkeypatch, tmp_path):
+def test_aiagent_claude_cli_provider_uses_direct_runtime(monkeypatch, tmp_path):
     monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
     with (
         patch("run_agent.get_tool_definitions", return_value=_make_tool_defs("web_search")),
         patch("run_agent.check_toolset_requirements", return_value={}),
         patch("run_agent.OpenAI") as mock_openai,
-        patch("agent.claude_cli_client.ClaudeCLIClient") as mock_claude_cli_client,
+        patch("agent.claude_cli_runtime.ClaudeCliRuntime") as mock_runtime,
     ):
-        cli_client = MagicMock()
-        mock_claude_cli_client.return_value = cli_client
-
         agent = AIAgent(
             api_key="claude-cli",
             base_url="claude-cli://local",
@@ -6505,14 +6573,14 @@ def test_aiagent_uses_claude_cli_client(monkeypatch, tmp_path):
             skip_memory=True,
         )
 
-    assert agent.client is cli_client
+    assert agent.client is None
+    assert agent.provider == "anthropic"
+    assert agent.api_mode == "claude_cli"
     mock_openai.assert_not_called()
-    mock_claude_cli_client.assert_called_once()
-    assert mock_claude_cli_client.call_args.kwargs["base_url"] == "claude-cli://local"
-    assert mock_claude_cli_client.call_args.kwargs["api_key"] == "claude-cli"
-    assert mock_claude_cli_client.call_args.kwargs["command"] == "/usr/local/bin/claude"
-    assert mock_claude_cli_client.call_args.kwargs["args"] == ["--no-session-persistence", "--tools", ""]
-    assert mock_claude_cli_client.call_args.kwargs["cwd"] == str(tmp_path.resolve())
+    mock_runtime.assert_called_once()
+    assert mock_runtime.call_args.kwargs["command"] == "/usr/local/bin/claude"
+    assert mock_runtime.call_args.kwargs["args"] == ["--no-session-persistence", "--tools", ""]
+    assert mock_runtime.call_args.kwargs["cwd"] == str(tmp_path.resolve())
 
 
 def test_aiagent_claude_cli_runtime_uses_terminal_cwd(monkeypatch, tmp_path):
