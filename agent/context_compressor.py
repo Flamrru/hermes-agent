@@ -1181,9 +1181,15 @@ class ContextCompressor(ContextEngine):
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""
-        self.last_prompt_tokens = usage.get("prompt_tokens", 0)
+        self.last_prompt_tokens = usage.get(
+            "context_prompt_tokens",
+            usage.get("prompt_tokens", 0),
+        )
         self.last_completion_tokens = usage.get("completion_tokens", 0)
-        self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
+        self.last_total_tokens = usage.get(
+            "context_total_tokens",
+            self.last_prompt_tokens + self.last_completion_tokens,
+        )
         if self.last_prompt_tokens > 0:
             self.last_real_prompt_tokens = self.last_prompt_tokens
             if self.last_prompt_tokens < self.threshold_tokens:

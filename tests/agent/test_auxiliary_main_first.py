@@ -373,6 +373,29 @@ class TestResolveAutoMainFirst:
         assert getattr(client, "base_url", "") == "claude-cli://local"
         assert model == "claude-opus-4-7"
 
+    def test_auto_claude_cli_main_runtime_ignores_stale_global_codex_model(self):
+        """Explicit Claude-CLI main_runtime must not mix with global Codex state."""
+        from agent import auxiliary_client as aux
+
+        aux.clear_runtime_main()
+        aux.set_runtime_main("openai-codex", "gpt-5.4", api_mode="codex_responses")
+        try:
+            client, model = aux.resolve_provider_client(
+                "auto",
+                None,
+                main_runtime={
+                    "provider": "anthropic",
+                    "model": "claude-opus-4-8",
+                    "api_mode": "claude_cli",
+                },
+                auxiliary_task="compression",
+            )
+        finally:
+            aux.clear_runtime_main()
+
+        assert getattr(client, "base_url", "") == "claude-cli://local"
+        assert model == "claude-opus-4-8"
+
     def test_api_key_fallback_routes_anthropic_through_claude_cli(self):
         """When main is Claude CLI, API-key fallback must not use Anthropic API."""
         from collections import OrderedDict

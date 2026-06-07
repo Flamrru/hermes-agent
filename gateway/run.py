@@ -11101,7 +11101,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # compress proactively — before the agent even starts.  (#628)
         #
         # Token source priority:
-        # 1. Actual API-reported prompt_tokens from the last turn
+        # 1. Tracked context prompt tokens from the last turn
         #    (stored in session_entry.last_prompt_tokens)
         # 2. Rough char-based estimate (str(msg)//4). Overestimates
         #    by 30-50% on code/JSON-heavy sessions, but that just
@@ -11225,12 +11225,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
                 _msg_count = len(history)
 
-                # Prefer actual API-reported tokens from the last turn
-                # (stored in session entry) over the rough char-based estimate.
+                # Prefer tracked context tokens from the last turn (stored in
+                # session entry) over the rough char-based estimate. For Claude
+                # CLI these deliberately avoid cache-read inflation.
                 _stored_tokens = session_entry.last_prompt_tokens
                 if _stored_tokens > 0:
                     _approx_tokens = _stored_tokens
-                    _token_source = "actual"
+                    _token_source = "tracked"
                 else:
                     _approx_tokens = estimate_messages_tokens_rough(history)
                     _token_source = "estimated"

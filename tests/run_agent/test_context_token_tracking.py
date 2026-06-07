@@ -1,9 +1,9 @@
 """Tests for context token tracking in run_agent.py's usage extraction.
 
 The context counter (status bar) must show the TOTAL prompt tokens including
-Anthropic's cached portions. This is an integration test for the token
-extraction in run_conversation(), not the ContextCompressor itself (which
-is tested in tests/agent/test_context_compressor.py).
+Anthropic API cached portions. Claude CLI resume cache reads are tracked
+separately for billing/cache diagnostics but not reused as context-window
+pressure because that bucket can be cumulative across resumes.
 """
 
 import sys
@@ -126,3 +126,32 @@ def test_codex_no_cache_fields(monkeypatch):
     agent = _make_agent(monkeypatch, "codex_responses", "openai-codex", resp)
     agent.run_conversation("hi")
     assert agent.context_compressor.last_prompt_tokens == 3000
+
+
+def test_claude_cli_cache_read_uses_transcript_estimate_for_context(monkeypatch):
+    resp = lambda: SimpleNamespace(
+        choices=[SimpleNamespace(index=0, message=SimpleNamespace(
+            role="assistant", content="ok", tool_calls=None, reasoning_content=None,
+        ), finish_reason="stop")],
+        usage=SimpleNamespace(
+            prompt_tokens=40,
+            completion_tokens=100,
+            total_tokens=140,
+            prompt_tokens_details=SimpleNamespace(
+                cached_tokens=2_058_463,
+                cache_write_tokens=25_577,
+            ),
+        ),
+        model="claude-opus-4-8",
+    )
+    monkeypatch.setattr(
+        "agent.conversation_loop.estimate_messages_tokens_rough",
+        lambda messages: 144_669,
+    )
+    agent = _make_agent(monkeypatch, "claude_cli", "anthropic", resp)
+    agent.run_conversation("hi")
+
+    assert agent.session_prompt_tokens == 2_084_080
+    assert agent.session_cache_read_tokens == 2_058_463
+    assert agent.session_cache_write_tokens == 25_577
+    assert agent.context_compressor.last_prompt_tokens == 144_669

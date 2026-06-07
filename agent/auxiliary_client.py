@@ -2739,11 +2739,12 @@ def _main_runtime_is_claude_cli_anthropic(
 ) -> bool:
     """True when Anthropic is configured as a Claude CLI runtime."""
     runtime = _normalize_main_runtime(main_runtime)
-    runtime_provider = runtime.get("provider") or _read_main_provider()
+    runtime_supplied = bool(runtime)
+    runtime_provider = runtime.get("provider") or ("" if runtime_supplied else _read_main_provider())
     runtime_api_mode = (
         str(api_mode or "").strip().lower()
         or runtime.get("api_mode", "").strip().lower()
-        or _read_main_api_mode()
+        or ("" if runtime_supplied else _read_main_api_mode())
     )
     return runtime_provider == "anthropic" and runtime_api_mode == "claude_cli"
 
@@ -4212,23 +4213,24 @@ def _resolve_auto(
     global auxiliary_is_nous, _stale_base_url_warned
     auxiliary_is_nous = False  # Reset — _try_nous() will set True if it wins
     runtime = _normalize_main_runtime(main_runtime)
+    runtime_supplied = bool(runtime)
     runtime_provider = runtime.get("provider", "")
     runtime_model = str(runtime.get("model") or "")
     runtime_base_url = str(runtime.get("base_url") or "")
     runtime_api_key = runtime.get("api_key", "")
     runtime_api_mode = str(runtime.get("api_mode") or "")
 
-    # Fall back to process-local globals when main_runtime dict was not
-    # provided or was incomplete.  ``set_runtime_main()`` now records
-    # base_url/api_key/api_mode alongside provider/model, so custom:
-    # providers get the full credential surface in Step 1 of the
-    # auto-detect chain.
-    if not runtime_base_url and _RUNTIME_MAIN_BASE_URL:
-        runtime_base_url = _RUNTIME_MAIN_BASE_URL
-    if not runtime_api_key and _RUNTIME_MAIN_API_KEY:
-        runtime_api_key = _RUNTIME_MAIN_API_KEY
-    if not runtime_api_mode and _RUNTIME_MAIN_API_MODE:
-        runtime_api_mode = _RUNTIME_MAIN_API_MODE
+    # Fall back to process-local globals only when no explicit main_runtime was
+    # provided. Gateway can run sessions concurrently; mixing an explicit
+    # Claude-CLI runtime with stale global Codex/OpenAI state produces invalid
+    # pairs such as ``gpt-5.4`` at ``claude-cli://local``.
+    if not runtime_supplied:
+        if not runtime_base_url and _RUNTIME_MAIN_BASE_URL:
+            runtime_base_url = _RUNTIME_MAIN_BASE_URL
+        if not runtime_api_key and _RUNTIME_MAIN_API_KEY:
+            runtime_api_key = _RUNTIME_MAIN_API_KEY
+        if not runtime_api_mode and _RUNTIME_MAIN_API_MODE:
+            runtime_api_mode = _RUNTIME_MAIN_API_MODE
 
     # ── Warn once if OPENAI_BASE_URL is set but config.yaml uses a named
     #    provider (not 'custom').  This catches the common "env poisoning"
@@ -4236,7 +4238,7 @@ def _resolve_auto(
     #    old OPENAI_BASE_URL lingers in ~/.hermes/.env. ──
     if not _stale_base_url_warned:
         _env_base = os.getenv("OPENAI_BASE_URL", "").strip()
-        _cfg_provider = runtime_provider or _read_main_provider()
+        _cfg_provider = runtime_provider or ("" if runtime_supplied else _read_main_provider())
         if (_env_base and _cfg_provider
                 and _cfg_provider != "custom"
                 and not _cfg_provider.startswith("custom:")):
@@ -4256,8 +4258,8 @@ def _resolve_auto(
     # on aggregators (OpenRouter, Nous) who previously got routed to a
     # cheap provider-side default.  Explicit per-task overrides set via
     # config.yaml (auxiliary.<task>.provider) still win over this.
-    main_provider = str(runtime_provider or _read_main_provider() or "")
-    main_model = str(runtime_model or _read_main_model() or "")
+    main_provider = str(runtime_provider or ("" if runtime_supplied else _read_main_provider()) or "")
+    main_model = str(runtime_model or ("" if runtime_supplied else _read_main_model()) or "")
 
     # MoA virtual provider: the "model" is a preset name (e.g. "opus-gpt") and
     # there is no real "moa" HTTP endpoint, so resolving an aux client against
@@ -4291,7 +4293,8 @@ def _resolve_auto(
 
     main_api_mode = (
         runtime_api_mode.strip().lower()
-        or _read_main_api_mode()
+        if runtime_api_mode
+        else ("" if runtime_supplied else _read_main_api_mode())
     )
     if (main_provider and main_model
             and main_provider not in {"auto", ""}):
@@ -4531,6 +4534,7 @@ def resolve_provider_client(
     original_provider = (provider or "").strip().lower()
     # Normalise aliases
     provider = _normalize_aux_provider(provider)
+    explicit_model = model
     if provider == "anthropic" and str(api_mode or "").strip().lower() == "claude_cli":
         client, final_model = _build_claude_cli_auxiliary_client(
             model,
@@ -4637,12 +4641,12 @@ def resolve_provider_client(
         # local server), an OpenRouter-formatted model override like
         # "google/gemini-3-flash-preview" won't work.  Drop it and use
         # the provider's own default model instead.
-        if model and "/" in model and resolved and "/" not in resolved:
+        if explicit_model and "/" in explicit_model and resolved and "/" not in resolved:
             logger.debug(
                 "Dropping OpenRouter-format model %r for non-OpenRouter "
-                "auxiliary provider (using %r instead)", model, resolved)
-            model = None
-        final_model = model or resolved
+                "auxiliary provider (using %r instead)", explicit_model, resolved)
+            explicit_model = None
+        final_model = explicit_model or resolved
         return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                 else (client, final_model))
 

@@ -61,6 +61,17 @@ class TestUpdateFromResponse:
         assert compressor.last_rough_tokens_when_real_prompt_fit == 90_000
         assert compressor.awaiting_real_usage_after_compression is False
 
+    def test_context_prompt_tokens_override_billing_prompt_tokens(self, compressor):
+        compressor.update_from_response({
+            "prompt_tokens": 2_084_080,
+            "context_prompt_tokens": 144_669,
+            "completion_tokens": 1000,
+            "total_tokens": 2_085_080,
+            "context_total_tokens": 145_669,
+        })
+        assert compressor.last_prompt_tokens == 144_669
+        assert compressor.last_total_tokens == 145_669
+
     def test_missing_fields_default_zero(self, compressor):
         compressor.update_from_response({})
         assert compressor.last_prompt_tokens == 0

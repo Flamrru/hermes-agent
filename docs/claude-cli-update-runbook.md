@@ -126,9 +126,25 @@ the detailed chronology below, but do not duplicate it here.
     `prompt_tokens_details.cached_tokens/cache_write_tokens` are counted as
     cache read/write buckets in Hermes state/logs instead of showing
     `in=0 out=0 total=0`.
+  - Cache read/write buckets are usage, cost, and cache diagnostics; they must
+    not be blindly reused as Claude-CLI context-window pressure. A 2026-06-07
+    audit saw cache-inclusive `prompt_tokens` above the 1M window during
+    healthy Claude-CLI resume calls. For Claude CLI responses with cache reads,
+    Hermes tracks context pressure from the rough Hermes transcript estimate
+    while keeping cache buckets in usage logs.
   - TUI/dashboard auto-title now passes `main_runtime` into `maybe_auto_title()`
     like Gateway/Telegram, so Claude-CLI main sessions keep the Haiku/title
     override instead of resolving `auto` back to main Opus.
+  - 2026-06-07 audit found a parallel-runtime leak where Hermes context
+    compression resolved `auto` to `claude-cli://local` but kept a stale
+    process-global Codex model (`gpt-5.4`) as the final model. That mix is
+    invalid and must not recur. For Claude-CLI main sessions,
+    `auxiliary.compression.provider: auto` means route the summary call through
+    the passed `main_runtime` Claude CLI model (`claude-opus-4-8`, normalized by
+    runtime to `[1m]`), not any OpenAI/Codex model unless the task explicitly
+    configures one. If GPT/OpenAI is explicitly selected for another route, prefer
+    the current GPT catalog (`gpt-5.5`) and never let legacy `gpt-5.4` leak into
+    Claude-CLI auxiliary calls.
   - Still verify live after Gateway restart: request logs should show
     `model=claude-opus-4-8[1m]`, normal follow-ups should keep
     `mode=resume`/`delta_messages=1`, and token logs should show real

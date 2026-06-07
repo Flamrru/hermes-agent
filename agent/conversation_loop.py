@@ -134,6 +134,30 @@ def _tool_call_names_from_message(message: Dict[str, Any]) -> List[str]:
     return names
 
 
+def _context_prompt_tokens_for_tracking(
+    agent: Any,
+    canonical_usage: Any,
+    messages: List[Dict[str, Any]],
+) -> int:
+    """Return the context-pressure token count for compression/hygiene.
+
+    Billing/usage should include Claude CLI cache reads, but that cache-read
+    bucket can be cumulative across resumes and exceed the model window. For
+    Claude CLI resume calls, use Hermes' transcript estimate for context
+    pressure while preserving cache buckets in session usage totals.
+    """
+    prompt_tokens = int(getattr(canonical_usage, "prompt_tokens", 0) or 0)
+    mode = str(getattr(agent, "api_mode", "") or "").strip().lower()
+    cache_read = int(getattr(canonical_usage, "cache_read_tokens", 0) or 0)
+    if mode != "claude_cli" or cache_read <= 0:
+        return prompt_tokens
+    try:
+        rough_tokens = int(estimate_messages_tokens_rough(messages) or 0)
+    except Exception:
+        rough_tokens = 0
+    return rough_tokens if rough_tokens > 0 else prompt_tokens
+
+
 def _claude_cli_internal_tool_iteration_count(
     messages: Optional[List[Dict[str, Any]]],
 ) -> tuple[int, bool]:
@@ -2220,7 +2244,9 @@ def run_conversation(
                             "error": "First response truncated due to output length limit"
                         }
                 
-                # Track actual token usage from response for context management
+                # Track token usage from response. Billing totals stay
+                # cache-inclusive; context tracking may use a route-specific
+                # pressure estimate (notably Claude CLI resume cache reads).
                 if hasattr(response, 'usage') and response.usage:
                     canonical_usage = normalize_usage(
                         response.usage,
@@ -2266,6 +2292,11 @@ def run_conversation(
                         except Exception as _moa_trace_exc:  # pragma: no cover - defensive
                             logger.debug("MoA trace flush failed: %s", _moa_trace_exc)
                     prompt_tokens = canonical_usage.prompt_tokens
+                    context_prompt_tokens = _context_prompt_tokens_for_tracking(
+                        agent,
+                        canonical_usage,
+                        messages,
+                    )
                     completion_tokens = canonical_usage.output_tokens
                     total_tokens = canonical_usage.total_tokens
                     # Forward canonical token + cache buckets so context engines
@@ -2274,6 +2305,8 @@ def run_conversation(
                     # back-compat with engines that only read prompt/completion/total.
                     usage_dict = {
                         "prompt_tokens": prompt_tokens,
+                        "context_prompt_tokens": context_prompt_tokens,
+                        "context_total_tokens": context_prompt_tokens + completion_tokens,
                         "completion_tokens": completion_tokens,
                         "total_tokens": total_tokens,
                         "input_tokens": canonical_usage.input_tokens,
@@ -2321,11 +2354,14 @@ def run_conversation(
                     _cache_pct = ""
                     if canonical_usage.cache_read_tokens and prompt_tokens:
                         _cache_pct = f" cache={canonical_usage.cache_read_tokens}/{prompt_tokens} ({100*canonical_usage.cache_read_tokens/prompt_tokens:.0f}%)"
+                    _context_note = ""
+                    if context_prompt_tokens != prompt_tokens:
+                        _context_note = f" context={context_prompt_tokens}"
                     logger.info(
-                        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s",
+                        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s",
                         agent.session_api_calls, agent.model, agent.provider or "unknown",
                         prompt_tokens, completion_tokens, total_tokens,
-                        api_duration, _cache_pct,
+                        api_duration, _cache_pct, _context_note,
                     )
 
                     # On the MoA path, agent.model/provider are the virtual
