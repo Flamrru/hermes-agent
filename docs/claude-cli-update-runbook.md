@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-04, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-07, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -1085,3 +1085,68 @@ the current coverage lives in `tests/agent/test_claude_cli_runtime.py`,
 `tests/agent/test_claude_cli_stale_watchdog.py`,
 `tests/agent/test_claude_cli_tool_proxy.py`, and
 `tests/hermes_cli/test_claude_cli_runtime_provider.py`.
+
+## 2026-06-07 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`1892e22ac` (`fix(skills): browse shows full catalog, not first 5000
+(#41413)`). Upstream moved once during validation, so the update was done in two
+passes: first onto `136dae779`, then onto `1892e22ac`.
+
+Safety anchors pushed to `private` before/during the update:
+
+```text
+backup/claude-cli-provider-before-update-20260607-115732-local
+backup/claude-cli-provider-before-update-20260607-115732-private
+backup/claude-cli-provider-before-update-20260607-second-pass
+```
+
+Notes on branch state:
+
+- Local `codex/claude-cli-provider` contained newer Desktop/MacBook fixes than
+  `private/codex/claude-cli-provider`, while `private` pointed at a different
+  older rebase shape. Both tips were backed up before rewriting `private`.
+- Final branch state before this documentation-only commit:
+  `origin/main...HEAD = 0 behind, 42 ahead`.
+
+Conflicts resolved:
+
+- `agent/agent_runtime_helpers.py`: kept upstream's current
+  `run_tool_execution_middleware` path and preserved Hermes tool execution
+  tracing. The older private direct `handle_function_call` block was not
+  reintroduced.
+- `apps/desktop/src/app/chat/hooks/use-composer-actions.ts`: kept upstream
+  i18n strings and preserved the private remote image upload fallback through
+  `image.upload`, so MacBook-local image bytes can still be relayed to the Mac
+  Mini gateway instead of sending unreadable local paths.
+- `apps/desktop/src/app/session/hooks/use-prompt-actions.ts`: first pass kept
+  the private stale-image retry. Second pass merged upstream's newer remote
+  media relay: remote Desktop now uses upstream `image.attach_bytes`; the
+  private fallback remains for non-remote `image.attach` failures where a stale
+  local path can be recovered from a preview/data URL via `image.upload`.
+
+Post-rebase invariants checked:
+
+- Claude CLI runtime still disables Claude Code native tools and slash commands.
+- Runtime contract still includes Opus 1M routing:
+  `system-prompt-v4-native-tools-disabled-opus-1m`.
+- Desktop image attach paths still avoid unreadable MacBook file paths in
+  remote Gateway mode.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+
+Validation run after the final upstream pass:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+npm --workspace apps/desktop run type-check: passed
+desktop Vitest focus files: 38 passed
+Python Claude CLI/Desktop/Gateway focus matrix: 1432 passed, 1 skipped, 2 warnings
+```
+
+Because this was another rebase over the private patch stack and `private` had
+an older divergent history, updating `private` requires:
+
+```bash
+git push --force-with-lease private codex/claude-cli-provider
+```
