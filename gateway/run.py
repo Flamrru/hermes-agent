@@ -14268,20 +14268,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         async def _on_confirm(choice: str):
             if choice == "cancel":
                 return f"🟡 /{command} cancelled. Conversation unchanged."
+            persisted = False
             if choice == "always":
                 try:
                     from cli import save_config_value
-                    save_config_value("approvals.destructive_slash_confirm", False)
-                    logger.info(
-                        "User opted out of destructive slash confirm (session=%s)",
-                        session_key,
+                    persisted = bool(
+                        save_config_value("approvals.destructive_slash_confirm", False)
                     )
+                    if persisted:
+                        logger.info(
+                            "User opted out of destructive slash confirm (session=%s)",
+                            session_key,
+                        )
+                    else:
+                        logger.warning("Failed to persist destructive_slash_confirm=false")
                 except Exception as exc:
                     logger.warning(
                         "Failed to persist destructive_slash_confirm=false: %s", exc,
                     )
             result = await execute()
-            if choice == "always":
+            if choice == "always" and persisted:
                 note = (
                     "\n\nℹ️ Future /clear, /new, /reset, and /undo will run "
                     "without confirmation. Re-enable via "
@@ -14292,6 +14298,14 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 # EphemeralReply or other — leave untouched; the opt-out note
                 # would otherwise mangle structured replies.  The persist itself
                 # already happened above; user gets the same UX next time.
+                return result
+            if choice == "always":
+                if isinstance(result, str):
+                    warning = (
+                        "\n\n⚠️ Could not save Always Approve, "
+                        "so this approval only applied once."
+                    )
+                    return result + warning
                 return result
             return result
 

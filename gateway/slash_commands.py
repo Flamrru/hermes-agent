@@ -4176,21 +4176,32 @@ class GatewaySlashCommandsMixin:
         async def _on_confirm(choice: str) -> Optional[str]:
             if choice == "cancel":
                 return t("gateway.reload_mcp.cancelled")
+            persisted = False
             if choice == "always":
                 # Persist the opt-out and run the reload.
                 try:
                     from cli import save_config_value
-                    save_config_value("approvals.mcp_reload_confirm", False)
-                    logger.info(
-                        "User opted out of /reload-mcp confirmation (session=%s)",
-                        session_key,
+                    persisted = bool(
+                        save_config_value("approvals.mcp_reload_confirm", False)
                     )
+                    if persisted:
+                        logger.info(
+                            "User opted out of /reload-mcp confirmation (session=%s)",
+                            session_key,
+                        )
+                    else:
+                        logger.warning("Failed to persist mcp_reload_confirm=false")
                 except Exception as exc:
                     logger.warning("Failed to persist mcp_reload_confirm=false: %s", exc)
             # once / always → run the reload
             result = await self._execute_mcp_reload(event)
-            if choice == "always":
+            if choice == "always" and persisted:
                 return f"{result}\n\n" + t("gateway.reload_mcp.always_followup")
+            if choice == "always":
+                return (
+                    f"{result}\n\n"
+                    "⚠️ Could not save Always Approve, so this approval only applied once."
+                )
             return result
 
         prompt_message = t("gateway.reload_mcp.confirm_prompt")
