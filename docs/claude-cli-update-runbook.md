@@ -1256,3 +1256,73 @@ an older divergent history, updating `private` requires:
 ```bash
 git push --force-with-lease private codex/claude-cli-provider
 ```
+
+## 2026-06-08 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`abcf996b1` (`feat(windows): enable dashboard /chat tab via ConPTY
+(win_pty_bridge) + tests (#42251)`). The update was staged in the scratch
+worktree `/private/tmp/hermes-update-preview-20260608` and then applied to the
+private branch after validation.
+
+Safety anchor:
+
+```text
+backup/claude-cli-provider-before-update-20260608-old-private
+```
+
+Final branch state:
+
+```text
+origin/main...HEAD = 0 behind, 50 ahead
+private/codex/claude-cli-provider = dbf2779e8 before this documentation commit
+```
+
+Conflicts resolved:
+
+- `agent/conversation_loop.py`: kept upstream's extracted turn prologue/finalizer
+  structure and preserved the private Claude CLI helper functions used for
+  skill-review cursor hydration and internal Hermes MCP tool counting.
+- `agent/turn_context.py`: ported private skill-review counter hydration into
+  the new upstream prologue location.
+- `agent/turn_finalizer.py`: ported private Claude CLI internal-tool accounting,
+  background-review logging, and skill-review cursor marking into the new
+  upstream finalizer location.
+- `tests/run_agent/test_memory_nudge_counter_hydration.py` and
+  `tests/tools/test_memory_tool.py`: kept upstream test relocation and private
+  regression coverage for Claude CLI skill/memory parity and full-memory
+  recovery guidance.
+- `gateway/run.py` / `gateway/slash_commands.py`: kept upstream's slash-command
+  extraction and ported the private "Always Approve persistence failed" warning
+  to the current locations (`/reload-mcp` in `slash_commands.py`, destructive
+  slash confirms in `run.py`).
+
+Post-rebase invariants checked:
+
+- Claude CLI image turns still use `--input-format stream-json` with SDK image
+  blocks.
+- MCP-enabled Claude CLI calls still use `--tools ToolSearch`,
+  `--strict-mcp-config`, and `--allowedTools mcp__hermes__*`.
+- Opus 4.8 still normalizes to `claude-opus-4-8[1m]`.
+- Desktop remote image flows still expose `image.attach_bytes` and preserve the
+  private `image.upload` fallback for stale local paths.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+
+Validation run:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+Python Claude CLI / Gateway / memory focus matrix: 461 passed
+Python Run-Agent / MCP / Gateway broader matrix: 1171 passed, 1 skipped, 1 warning
+Desktop type-check: passed
+Desktop focused Vitest: 50 passed
+Real worktree smoke after applying scratch HEAD: py_compile passed; 82 targeted tests passed
+```
+
+Operator note: while applying the tested scratch HEAD, the main worktree was
+found on `main` because another session had checked out and fast-forwarded it.
+`main` was restored to `origin/main` (`abcf996b1`) before switching back to
+`codex/claude-cli-provider`; the private old tip remains backed up at the anchor
+above. Push target was `private` only, with `force-with-lease`; nothing was
+pushed to `origin`.
