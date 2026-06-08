@@ -66,13 +66,18 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__hermes__*"
     assert "--session-id" in cmd
     assert "--resume" not in cmd
-    assert cmd[cmd.index("--tools") + 1] == ""
+    assert cmd[cmd.index("--tools") + 1] == "ToolSearch"
     assert "--disable-slash-commands" in cmd
     assert "--system-prompt" in cmd
     system_prompt = cmd[cmd.index("--system-prompt") + 1]
     assert "stable system" in system_prompt
-    assert "Hermes tools are available" in system_prompt
-    assert "preserve the Hermes Agent identity" in system_prompt
+    assert "Hermes tools are available only as Claude Code MCP tools" in system_prompt
+    assert "Preserve the Hermes Agent identity" in system_prompt
+    assert "`mcp__hermes__read_file`" in system_prompt
+    assert "`bash`" in system_prompt
+    assert "XML `<invoke ...>`" in system_prompt
+    assert "Those are not execution" in system_prompt
+    assert "native `ToolSearch` may be used only to inspect" in system_prompt
     assert "--append-system-prompt" not in cmd
     assert "--append-system-prompt-file" not in cmd
     assert "read_file" not in captured["kwargs"]["input"]
@@ -110,6 +115,9 @@ def test_runtime_omits_mcp_for_toolless_calls(tmp_path, monkeypatch):
     assert "--allowedTools" not in cmd
     assert cmd[cmd.index("--tools") + 1] == ""
     assert "--disable-slash-commands" in cmd
+    system_prompt = cmd[cmd.index("--system-prompt") + 1]
+    assert "No Hermes MCP tools are enabled for this call" in system_prompt
+    assert "mcp__hermes__" not in system_prompt
 
 
 def test_runtime_max_turns_follows_hermes_iteration_budget(tmp_path, monkeypatch):
@@ -139,7 +147,7 @@ def test_runtime_max_turns_follows_hermes_iteration_budget(tmp_path, monkeypatch
     assert _resolve_max_turns_arg() == "90"
 
 
-def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):
+def test_runtime_replaces_user_tools_flag_for_mcp_calls_and_restricts_to_toolsearch(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}
 
@@ -167,7 +175,7 @@ def test_runtime_disables_claude_native_tools_and_skills(tmp_path, monkeypatch):
 
     cmd = captured["cmd"]
     assert cmd.count("--tools") == 1
-    assert cmd[cmd.index("--tools") + 1] == ""
+    assert cmd[cmd.index("--tools") + 1] == "ToolSearch"
     assert "--disable-slash-commands" in cmd
     assert cmd[cmd.index("--allowedTools") + 1] == "mcp__hermes__*"
 
@@ -293,6 +301,260 @@ def test_runtime_strips_legacy_hermes_invoke_markup_from_prompt_stream_and_final
     assert "<parameter" not in captured["input"]
     assert streamed == ["Ich schaue nach.\n"]
     assert response.choices[0].message.content == "Ich schaue nach."
+
+
+def test_runtime_strips_visible_mcp_tool_text_artifacts_from_prompt_stream_and_final(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+    leaked_history = (
+        "Ich schaue nach.\n\n"
+        '<invoke name="mcp__hermes__skill_view">\n'
+        '<parameter name="name">claude-code-usage-grab</parameter>\n'
+        "</invoke>\n\n"
+        "`````tool\n"
+        '{"name":"mcp__hermes__terminal","input":{"command":"pwd"}}\n'
+        "`````"
+    )
+    leaked_stream = (
+        "Ich schaue nach.\n\n"
+        "`````tool\n"
+        '{"name":"mcp__hermes__terminal","input":{"command":"pwd"}}\n'
+        "`````"
+    )
+    stdout = "\n".join(
+        [
+            json.dumps(
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Your tool call was malformed and could not be parsed. Please retry.",
+                            }
+                        ],
+                    },
+                }
+            ),
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": leaked_stream}]}}),
+            json.dumps({"type": "result", "result": leaked_stream, "session_id": "sess-mcp-text"}),
+            "",
+        ]
+    )
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        captured["input"] = kwargs.get("input") or ""
+        callback = kwargs.get("stdout_line_callback")
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": leaked_history},
+                {"role": "user", "content": "second"},
+            ],
+            tools=[],
+            stream_callback=streamed.append,
+        )
+
+    assert "mcp__hermes__" not in captured["input"]
+    assert "<invoke" not in captured["input"]
+    assert "```tool" not in captured["input"]
+    assert "`````tool" not in captured["input"]
+    assert all("mcp__hermes__" not in str(chunk) for chunk in streamed)
+    assert all("malformed" not in str(chunk) for chunk in streamed)
+    assert streamed == ["Ich schaue nach.\n"]
+    assert response.choices[0].message.content == "Ich schaue nach."
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        (
+            "Ich pruefe das.\n"
+            '<invoke name="terminal"><parameter name="command">pwd</parameter></invoke>\n'
+            '<invoke name="mcp__hermes__read_file">'
+            '<parameter name="path">/tmp/marker.txt</parameter></invoke>'
+        ),
+        (
+            "Ich schreibe die Datei.\n"
+            "`````tool\n"
+            '{"name":"mcp__hermes__write_file","input":{"path":"/tmp/x.txt","content":"OK"}}\n'
+            "`````"
+        ),
+        (
+            "```\\nmcp__hermes__write_file\\n```\n\n"
+            "Let me execute these steps.\n"
+            'mcp__hermes__write_file\n{"path":"/tmp/x.txt","content":"OK"}\n'
+            "function_results: fake-result-id"
+        ),
+        "```bash\npwd\n```\n\nLass mich das ausführen.",
+        "```bash\npwd\n```\n\nIch arbeite das jetzt mit den Hermes MCP Tools ab.",
+        "```bash\npwd\n```\n\nMoment — ich hab oben nur Text ausgegeben statt echte Tool-Calls.",
+        "<system>Tool ran without output.</system>",
+        "Ich habe genau ein Werkzeug zur Verfügung: LSP. Terminal gibt es hier nicht.",
+    ],
+)
+def test_runtime_retries_visible_tool_simulation_instead_of_salvaging_tool_calls(
+    tmp_path,
+    monkeypatch,
+    bad_text,
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        calls.append({"cmd": _cmd, "input": kwargs.get("input")})
+        callback = kwargs.get("stdout_line_callback")
+        if len(calls) == 1:
+            stdout = "\n".join(
+                [
+                    json.dumps({"type": "system", "session_id": "sess-poison"}),
+                    json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": bad_text}]}}),
+                    json.dumps({"type": "result", "session_id": "sess-poison", "result": bad_text}),
+                    "",
+                ]
+            )
+        else:
+            stdout = "\n".join(
+                [
+                    json.dumps({"type": "system", "session_id": "sess-fresh"}),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "message": {"content": [{"type": "text", "text": "Ich pruefe das sauber."}]},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "result",
+                            "session_id": "sess-fresh",
+                            "result": "Ich pruefe das sauber.",
+                        }
+                    ),
+                    "",
+                ]
+            )
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use tools"}],
+            tools=[
+                {"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+            ],
+            stream_callback=streamed.append,
+        )
+
+    choice = response.choices[0]
+    assert len(calls) == 2
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--resume" not in calls[1]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "--session-id" in calls[1]["cmd"]
+    assert runtime._load_binding()["session_id"] == "sess-fresh"
+    assert choice.finish_reason == "stop"
+    assert "<invoke" not in choice.message.content
+    assert "```tool" not in choice.message.content
+    assert "Tool ran without output" not in choice.message.content
+    assert "LSP" not in choice.message.content
+    assert choice.message.tool_calls is None
+    assert choice.message.content == "Ich pruefe das sauber."
+    assert streamed == ["Ich pruefe das sauber."]
+
+
+def test_runtime_repeated_visible_tool_simulation_raises_and_does_not_save_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+    poison = "<system>Tool ran without output.</system>"
+
+    def fake_run(_cmd, **kwargs):
+        calls.append(_cmd)
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "system", "session_id": f"sess-poison-{len(calls)}"}),
+                json.dumps({"type": "result", "session_id": f"sess-poison-{len(calls)}", "result": poison}),
+                "",
+            ]
+        )
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        with pytest.raises(RuntimeError, match="visible tool-simulation"):
+            runtime.complete(
+                model="sonnet",
+                messages=[{"role": "user", "content": "Use tools"}],
+                tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+            )
+
+    assert len(calls) == 2
+    assert runtime._load_binding() == {}
+
+
+def test_runtime_does_not_execute_plain_shell_example_without_execution_intent(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(_cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","session_id":"sess-shell-example","result":"Hier ist ein Beispiel:\\n```bash\\necho hi\\n```"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Show a command"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+        )
+
+    assert response.choices[0].finish_reason == "stop"
+    assert response.choices[0].message.tool_calls is None
+    assert "```bash" in response.choices[0].message.content
+
+
+def test_runtime_does_not_execute_visible_tool_text_for_toolless_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(_cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '{"type":"result","session_id":"sess-title","result":'
+                '"Title\\n<invoke name=\\"terminal\\"><parameter name=\\"command\\">pwd</parameter></invoke>"}\n'
+            ),
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="title-generation")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="haiku",
+            messages=[{"role": "user", "content": "title"}],
+            tools=[],
+        )
+
+    assert response.choices[0].finish_reason == "stop"
+    assert response.choices[0].message.tool_calls is None
+    assert response.choices[0].message.content == "Title"
 
 
 def test_runtime_strips_claude_local_command_caveat_from_prompt_stream_and_final(tmp_path, monkeypatch):
@@ -976,6 +1238,72 @@ def test_runtime_legacy_invoke_binding_starts_fresh_session(tmp_path, monkeypatc
     (claude_session_dir / "old-sess.jsonl").write_text(
         '{"type":"assistant","message":{"content":[{"type":"text",'
         '"text":"<invoke name=\\"hermes:bash\\"><parameter name=\\"command\\">pwd</parameter></invoke>"}]}}\n',
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"},
+    ]
+    runtime._save_binding(
+        {
+            "session_id": "old-sess",
+            "sent_message_count": 2,
+            "prefix_hash": runtime._messages_hash(messages[:2]),
+            "context_hash": runtime._context_hash(model="sonnet", messages=messages, tools=[]),
+            "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="sonnet", messages=messages, tools=[])
+
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "fresh_reason=binding_stale_transcript_marker" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_text",
+    [
+        '<invoke name="terminal"><parameter name="command">pwd</parameter></invoke>',
+        '<invoke name="mcp__hermes__terminal"><parameter name="command">pwd</parameter></invoke>',
+        '`````tool\n{"name":"mcp__hermes__terminal","input":{"command":"pwd"}}\n`````',
+        "```bash\npwd\n```\n\nLass mich das ausführen.",
+        "```bash\npwd\n```\n\nIch arbeite das jetzt mit den Hermes MCP Tools ab.",
+        "```bash\npwd\n```\n\nMoment — ich hab oben nur Text ausgegeben statt echte Tool-Calls.",
+        "Your tool call was malformed and could not be parsed. Please retry.",
+    ],
+)
+def test_runtime_mcp_text_artifact_binding_starts_fresh_session(tmp_path, monkeypatch, caplog, bad_text):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    event_type = "user" if "malformed" in bad_text else "assistant"
+    role = "user" if event_type == "user" else "assistant"
+    (claude_session_dir / "old-sess.jsonl").write_text(
+        json.dumps(
+            {
+                "type": event_type,
+                "isMeta": event_type == "user",
+                "message": {"role": role, "content": [{"type": "text", "text": bad_text}]},
+            }
+        )
+        + "\n",
         encoding="utf-8",
     )
     calls = []

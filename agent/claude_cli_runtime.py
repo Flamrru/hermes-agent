@@ -35,7 +35,7 @@ CLAUDE_CLI_MARKER_BASE_URL = "claude-cli://local"
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _SESSION_FILE_NAME = "claude_cli_sessions.json"
-_RUNTIME_CONTRACT_VERSION = "system-prompt-v4-native-tools-disabled-opus-1m"
+_RUNTIME_CONTRACT_VERSION = "system-prompt-v7-mcp-toolsearch-opus-1m"
 
 logger = logging.getLogger(__name__)
 
@@ -79,21 +79,93 @@ _CLAUDE_CLI_STALE_TRANSCRIPT_MARKERS = (
     "<local-command-caveat>",
     "local-command-caveat",
     _CLAUDE_CLI_LOCAL_COMMAND_CAVEAT_TEXT,
+    '<invoke name="',
+    "<invoke name='",
+    '<invoke name=\\"',
+    "<invoke name=\\'",
     '<invoke name="hermes:',
     "<invoke name='hermes:",
     '<invoke name=\\"hermes:',
     "<invoke name=\\'hermes:",
+    '<invoke name="mcp__hermes__',
+    "<invoke name='mcp__hermes__",
+    '<invoke name=\\"mcp__hermes__',
+    "<invoke name=\\'mcp__hermes__",
+    "```tool",
+    "````tool",
+    "`````tool",
+    "Your tool call was malformed and could not be parsed. Please retry.",
+    "<system>Tool ran without output",
+    "Tool ran without output or completion confirmation",
+    "nur Code-Intelligence-Tools",
+    "genau ein Werkzeug zur Verfügung: LSP",
+    "genau ein Werkzeug zur Verfuegung: LSP",
+    "only Code-Intelligence",
 )
 _LEGACY_HERMES_INVOKE_BLOCK_RE = re.compile(
-    r"\s*<invoke\s+name=(?P<quote>['\"])hermes:[^'\"]+(?P=quote)\s*>.*?</invoke>\s*",
+    r"\s*<invoke\s+name=(?P<quote>['\"])[^'\"]+(?P=quote)\s*>.*?</invoke>\s*",
     re.DOTALL,
 )
 _LEGACY_HERMES_INVOKE_TAIL_RE = re.compile(
-    r"\s*<invoke\s+name=(?P<quote>['\"])hermes:[^'\"]+(?P=quote)\s*>.*\Z",
+    r"\s*<invoke\s+name=(?P<quote>['\"])[^'\"]+(?P=quote)\s*>.*\Z",
     re.DOTALL,
+)
+_CLAUDE_CLI_TEXT_TOOL_FENCE_RE = re.compile(
+    r"\s*`{3,}[^\n`]*tool[^\n`]*\n.*?\n`{3,}\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLAUDE_CLI_TOOL_FENCE_BLOCK_RE = re.compile(
+    r"`{3,}[^\n`]*tool[^\n`]*\n(?P<body>.*?)\n`{3,}",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLAUDE_CLI_SHELL_FENCE_BLOCK_RE = re.compile(
+    r"`{3,}[ \t]*(?:bash|sh|shell|zsh)[^\n`]*\n(?P<command>.*?)\n`{3,}",
+    re.DOTALL | re.IGNORECASE,
+)
+_CLAUDE_CLI_SHELL_EXECUTION_PHRASES = (
+    "lass mich das ausführen",
+    "lass mich das ausfuehren",
+    "lass mich es ausführen",
+    "lass mich es ausfuehren",
+    "ich führe das aus",
+    "ich fuehre das aus",
+    "ich werde das ausführen",
+    "ich werde das ausfuehren",
+    "ich arbeite das jetzt",
+    "jetzt richtig",
+    "echte tool-call",
+    "echte tool calls",
+    "tool-calls",
+    "tool calls",
+    "statt echte tool",
+    "nur text ausgegeben",
+    "nur text ausgegeben statt",
+    "hermes mcp tools",
+    "let me run",
+    "let me execute",
+    "i'll run",
+    "i will run",
+    "i'm going to run",
+    "real tool call",
+    "real tool-call",
+    "only printed text",
 )
 _LEGACY_HERMES_MALFORMED_NOTICE_RE = re.compile(
     r"(?m)^\s*Your tool call was malformed and could not be parsed\. Please retry\.\s*$"
+)
+_CLAUDE_CLI_VISIBLE_TOOL_RESULT_SYSTEM_RE = re.compile(
+    r"\s*<system>\s*Tool ran without output\.?\s*</system>\s*",
+    re.IGNORECASE,
+)
+_CLAUDE_CLI_VISIBLE_TOOL_NO_OUTPUT_NOTICE_RE = re.compile(
+    r"(?ims)\s*Tool ran without output or completion confirmation\."
+    r"(?:\s*The command may have produced no output or may have timed out\.)?"
+    r"(?:\s*Please verify the result with a follow-up command if needed\.)?\s*",
+)
+_CLAUDE_CLI_FALSE_TOOL_DENIAL_PATTERNS = (
+    re.compile(r"(?is)\bnur\s+Code-Intelligence-Tools\b.*\bLSP\b"),
+    re.compile(r"(?is)\bgenau\s+ein\s+Werkzeug\s+zur\s+Verf(?:ü|ue)gung\s*:\s*LSP\b"),
+    re.compile(r"(?is)\bonly\s+Code-Intelligence\b.*\bLSP\b"),
 )
 _CLAUDE_CLI_LOCAL_COMMAND_CAVEAT_TAG_RE = re.compile(
     r"\s*<local-command-caveat>.*?</local-command-caveat>\s*",
@@ -210,6 +282,77 @@ def _looks_like_claude_cli_compact_summary_text(text: Any) -> bool:
     return bool(value and value.startswith(_CLAUDE_CLI_COMPACT_TEXT_PREFIX))
 
 
+def _looks_like_claude_cli_shell_execution_artifact(text: Any) -> bool:
+    value = str(text or "")
+    if not value or not _CLAUDE_CLI_SHELL_FENCE_BLOCK_RE.search(value):
+        return False
+    lower = value.lower()
+    return any(phrase in lower for phrase in _CLAUDE_CLI_SHELL_EXECUTION_PHRASES)
+
+
+def _has_enabled_claude_cli_mcp_tools(tool_names: Iterable[str] | None) -> bool:
+    return any(str(name or "").strip() for name in (tool_names or []))
+
+
+def _looks_like_claude_cli_visible_tool_poison(
+    text: Any,
+    tool_names: Iterable[str] | None = None,
+) -> bool:
+    """Return true for assistant-visible Claude Code tool simulation.
+
+    Real Hermes work in this bridge arrives either as structured Claude CLI MCP
+    ``tool_use`` blocks or through the parent tool proxy. Text that describes a
+    tool result, an XML invocation, or a fake "only LSP" tool surface is poison
+    for a main Hermes turn: saving/resuming that transcript teaches Claude to
+    keep simulating tools instead of calling MCP.
+    """
+    value = str(text or "")
+    if not value or not _has_enabled_claude_cli_mcp_tools(tool_names):
+        return False
+    lower = value.lower()
+    if "<system>tool ran without output" in lower:
+        return True
+    if "tool ran without output or completion confirmation" in lower:
+        return True
+    if "mcp__hermes__" in lower:
+        return True
+    if "function_results:" in lower:
+        return True
+    if "<invoke" in lower:
+        return True
+    if _CLAUDE_CLI_TOOL_FENCE_BLOCK_RE.search(value):
+        return True
+    if _looks_like_claude_cli_shell_execution_artifact(value):
+        return True
+    return any(pattern.search(value) for pattern in _CLAUDE_CLI_FALSE_TOOL_DENIAL_PATTERNS)
+
+
+def _event_text_fragments(event: dict[str, Any]) -> list[str]:
+    if not isinstance(event, dict):
+        return []
+    fragments: list[str] = []
+    for key in ("result",):
+        value = event.get(key)
+        if isinstance(value, str):
+            fragments.append(value)
+    delta = event.get("delta")
+    if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+        fragments.append(delta["text"])
+    message = event.get("message")
+    if isinstance(message, dict):
+        content = message.get("content")
+        if isinstance(content, str):
+            fragments.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    fragments.append(part["text"])
+    content_block = event.get("content_block")
+    if isinstance(content_block, dict) and isinstance(content_block.get("text"), str):
+        fragments.append(content_block["text"])
+    return fragments
+
+
 def _strip_legacy_hermes_tool_markup(text: Any) -> str:
     """Remove obsolete/internal Claude CLI transcript artifacts from visible text.
 
@@ -224,6 +367,11 @@ def _strip_legacy_hermes_tool_markup(text: Any) -> str:
         return ""
     value = _CLAUDE_CLI_LOCAL_COMMAND_CAVEAT_TAG_RE.sub("\n", value)
     value = _CLAUDE_CLI_LOCAL_COMMAND_CAVEAT_VISIBLE_RE.sub("\n", value)
+    value = _CLAUDE_CLI_VISIBLE_TOOL_RESULT_SYSTEM_RE.sub("\n", value)
+    value = _CLAUDE_CLI_VISIBLE_TOOL_NO_OUTPUT_NOTICE_RE.sub("\n", value)
+    value = _CLAUDE_CLI_TEXT_TOOL_FENCE_RE.sub("\n", value)
+    if _looks_like_claude_cli_shell_execution_artifact(value):
+        value = _CLAUDE_CLI_SHELL_FENCE_BLOCK_RE.sub("\n", value)
     value = _LEGACY_HERMES_INVOKE_BLOCK_RE.sub("\n", value)
     value = _LEGACY_HERMES_INVOKE_TAIL_RE.sub("", value)
     value = _LEGACY_HERMES_MALFORMED_NOTICE_RE.sub("", value)
@@ -244,10 +392,29 @@ def _is_internal_claude_cli_transcript_event(event: dict[str, Any]) -> bool:
     )
     message = event.get("message")
     message_role = str(message.get("role") or "") if isinstance(message, dict) else ""
+    message_text = ""
+    if isinstance(message, dict):
+        content = message.get("content")
+        if isinstance(content, str):
+            message_text = content
+        elif isinstance(content, list):
+            message_text = "".join(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
     if has_local_command_caveat and (
         _is_truthy_event_flag(event.get("isMeta"))
         or str(event.get("type") or "") == "user"
         or message_role == "user"
+    ):
+        return True
+    if (
+        _is_truthy_event_flag(event.get("isMeta"))
+        and isinstance(message, dict)
+        and message_role == "user"
+        and message_text.strip()
+        == "Your tool call was malformed and could not be parsed. Please retry."
     ):
         return True
     for key in ("isCompactSummary", "isVisibleInTranscriptOnly", "isSidechain"):
@@ -581,7 +748,37 @@ def _messages_to_prompt(
     return "\n\n".join(chunks).strip()
 
 
-def _system_prompt_text(messages: Iterable[dict[str, Any]]) -> str:
+def _claude_cli_mcp_tool_prompt(tool_names: Iterable[str] | None) -> str:
+    names = _stable_tool_names(str(name or "").strip() for name in (tool_names or []) if str(name or "").strip())
+    if not names:
+        return (
+            "No Hermes MCP tools are enabled for this call. Do not attempt tool "
+            "execution; answer directly from the provided context."
+        )
+    mcp_names = [f"mcp__hermes__{name}" for name in names]
+    preview = ", ".join(f"`{name}`" for name in mcp_names[:60])
+    if len(mcp_names) > 60:
+        preview += f", ... ({len(mcp_names)} total)"
+    return (
+        "Hermes tools are available only as Claude Code MCP tools with exact "
+        f"names: {preview}. When an external action, filesystem read/write, "
+        "shell command, browser action, memory, skill, or session lookup is "
+        "needed, use the structured Claude Code tool-call interface for one of "
+        "those exact `mcp__hermes__...` tools and wait for its result. Do not "
+        "write tool calls in assistant text. Invalid text-only tool names/forms "
+        "include `bash`, `Bash`, `terminal`, `hermes:bash`, `hermes - Bash`, "
+        "`hermes - Bash (MCP)`, XML `<invoke ...>`, Markdown ```tool fences, "
+        "JSON snippets, and visible shell-code fences. Those are not execution. "
+        "Claude Code's native `ToolSearch` may be used only to inspect the "
+        "available MCP surface; actual work must use `mcp__hermes__...` tools."
+    )
+
+
+def _system_prompt_text(
+    messages: Iterable[dict[str, Any]],
+    *,
+    tool_names: Iterable[str] | None = None,
+) -> str:
     chunks: list[str] = []
     for msg in messages:
         if isinstance(msg, dict) and msg.get("role") == "system":
@@ -589,11 +786,12 @@ def _system_prompt_text(messages: Iterable[dict[str, Any]]) -> str:
             if text:
                 chunks.append(text)
     chunks.append(
-        "Hermes tools are available through the Claude Code MCP server named "
-        "'hermes'. Use those MCP tools when external actions or local context "
-        "are needed. Claude Code CLI is only the local execution transport; "
-        "preserve the Hermes Agent identity and behavior from this system prompt."
+        "Claude Code CLI is only the local model transport for Hermes Agent. "
+        "Do not act as Claude Code or its native CLI. Preserve the Hermes Agent "
+        "identity, memory/skill behavior, gateway semantics, approvals, cwd, "
+        "and user-visible progress from this system prompt."
     )
+    chunks.append(_claude_cli_mcp_tool_prompt(tool_names))
     return "\n\n".join(chunks).strip()
 
 
@@ -764,7 +962,7 @@ class ClaudeCliRuntime:
             prompt_messages = request_messages
             resume_session_id = None
             fresh_session_id = str(uuid.uuid4())
-            system_text = _system_prompt_text(request_messages)
+            system_text = _system_prompt_text(request_messages, tool_names=tool_names)
 
         image_hydrator = _ClaudeCliImageHydrator(self.cwd)
         prompt_text = _messages_to_prompt(prompt_messages, image_hydrator=image_hydrator)
@@ -845,6 +1043,53 @@ class ClaudeCliRuntime:
             parent_tool_proxy_url=parent_tool_proxy_url,
             parent_tool_proxy_token=parent_tool_proxy_token,
         )
+        if isinstance(output, dict) and output.get("visible_tool_poison"):
+            logger.warning(
+                "Claude CLI emitted visible tool-simulation artifact; discarding session "
+                "and retrying once fresh session_id=%s session_key=%s",
+                session_id or "",
+                self.session_key,
+            )
+            self._delete_binding()
+            retry_hydrator = _ClaudeCliImageHydrator(self.cwd)
+            retry_prompt_text = _messages_to_prompt(request_messages, image_hydrator=retry_hydrator)
+            if not retry_prompt_text:
+                retry_prompt_text = "Continue."
+            if _DATA_IMAGE_PREFIX in retry_prompt_text:
+                raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
+            retry_session_id = str(uuid.uuid4())
+            logger.info(
+                "Claude CLI visible tool-simulation retry: model=%s messages=%d "
+                "prompt_chars=%d tools=%d old_session_id=%s requested_session_id=%s cli_images=%d",
+                normalized_model,
+                len(request_messages),
+                len(retry_prompt_text),
+                len(tool_names),
+                session_id or "",
+                retry_session_id,
+                len(retry_hydrator.paths),
+            )
+            output, session_id = self._run_prompt(
+                retry_prompt_text,
+                model=normalized_model,
+                effort=cli_effort,
+                system_text=_system_prompt_text(request_messages, tool_names=tool_names),
+                timeout_seconds=_timeout_seconds(timeout),
+                resume_session_id=None,
+                fresh_session_id=retry_session_id,
+                tool_names=tool_names,
+                user_task=user_task,
+                stream_callback=stream_callback,
+                tool_progress_callback=tool_progress_callback,
+                parent_tool_proxy_url=parent_tool_proxy_url,
+                parent_tool_proxy_token=parent_tool_proxy_token,
+            )
+            if isinstance(output, dict) and output.get("visible_tool_poison"):
+                self._delete_binding()
+                raise RuntimeError(
+                    "Claude CLI emitted visible tool-simulation text instead of structured "
+                    "Hermes MCP tool calls"
+                )
         session_has_stale_marker = self._session_jsonl_has_stale_marker(session_id or "")
         if session_id and not session_has_stale_marker:
             self._save_binding(
@@ -949,6 +1194,15 @@ class ClaudeCliRuntime:
             with path.open("r", encoding="utf-8", errors="replace") as f:
                 for raw_line in f:
                     if any(marker in raw_line for marker in _CLAUDE_CLI_STALE_TRANSCRIPT_MARKERS):
+                        return True
+                    try:
+                        event = json.loads(raw_line)
+                    except Exception:
+                        event = None
+                    if isinstance(event, dict) and any(
+                        _looks_like_claude_cli_visible_tool_poison(fragment, tool_names=("__any__",))
+                        for fragment in _event_text_fragments(event)
+                    ):
                         return True
         except Exception:
             return False
@@ -1107,6 +1361,7 @@ class ClaudeCliRuntime:
             stdout_line_callback = self._make_stdout_stream_callback(
                 stream_callback,
                 live_stdout_seen=live_stdout_seen,
+                tool_names=tool_names,
             )
             try:
                 lock_key = resume_session_id or fresh_session_id or self.session_key
@@ -1146,6 +1401,7 @@ class ClaudeCliRuntime:
         output = self._parse_cli_output(
             proc.stdout or "",
             stream_callback=None if live_stdout_seen[0] else stream_callback,
+            tool_names=tool_names,
         )
         if proc.returncode != 0:
             if output.get("result") and not output.get("is_error") and not (proc.stderr or "").strip():
@@ -1203,6 +1459,7 @@ class ClaudeCliRuntime:
         stream_callback: Any,
         *,
         live_stdout_seen: list[bool],
+        tool_names: list[str] | None = None,
     ) -> Any:
         if not callable(stream_callback):
             return None
@@ -1210,6 +1467,8 @@ class ClaudeCliRuntime:
         state: dict[str, Any] = {
             "last_message_text": "",
             "tool_use_ids": set(),
+            "tool_names": list(tool_names or []),
+            "saw_visible_tool_poison": False,
         }
 
         def _on_stdout_line(raw_line: str) -> None:
@@ -1234,6 +1493,18 @@ class ClaudeCliRuntime:
         if not isinstance(event, dict):
             return
         if _is_internal_claude_cli_transcript_event(event):
+            return
+        if state.get("saw_visible_tool_poison"):
+            return
+        if any(
+            _looks_like_claude_cli_visible_tool_poison(
+                fragment,
+                tool_names=state.get("tool_names"),
+            )
+            for fragment in _event_text_fragments(event)
+        ):
+            state["saw_visible_tool_poison"] = True
+            logger.warning("Claude CLI visible tool-simulation artifact suppressed from live stream")
             return
 
         text_delta = self._extract_live_text_delta(event, state)
@@ -1600,11 +1871,7 @@ class ClaudeCliRuntime:
         command = self._ensure_flag(command, "--include-partial-messages")
         command = self._ensure_flag(command, "--verbose")
         command = self._ensure_flag_value(command, "--setting-sources", "user")
-        # Hermes owns tools and skills. Claude Code is only the local transport;
-        # disabling its native toolset prevents invisible Read/Write/Edit/Bash
-        # calls that bypass Hermes' MCP loop and Telegram tool progress.
         command = self._remove_flag_value(command, "--tools")
-        command = self._ensure_flag_value(command, "--tools", "")
         command = self._ensure_flag(command, "--disable-slash-commands")
         command = self._ensure_flag_value(command, "--model", model)
         if effort is not None:
@@ -1612,9 +1879,18 @@ class ClaudeCliRuntime:
             if effort:
                 command = self._ensure_flag_value(command, "--effort", effort)
         if mcp_config is not None:
+            # Claude Code 2.1.168 treats `--tools ""` as disabling MCP tools too.
+            # `--tools ToolSearch` keeps MCP discovery alive without exposing
+            # native shell/file/browser tools; actual work stays behind the
+            # Hermes MCP allowlist below.
+            command = self._ensure_flag_value(command, "--tools", "ToolSearch")
             command = self._ensure_flag_value(command, "--mcp-config", str(mcp_config))
             command = self._ensure_flag(command, "--strict-mcp-config")
             command = self._ensure_flag_value(command, "--allowedTools", "mcp__hermes__*")
+        else:
+            # Tool-less auxiliary calls should stay tool-less and must not receive
+            # the Hermes MCP bridge or any Claude Code native tools.
+            command = self._ensure_flag_value(command, "--tools", "")
         if not self._has_flag(command, "--max-turns"):
             command.extend(["--max-turns", _resolve_max_turns_arg()])
         if system_text:
@@ -1732,13 +2008,20 @@ class ClaudeCliRuntime:
             idx += 1
         return command
 
-    def _parse_cli_output(self, stdout: str, *, stream_callback: Any) -> dict[str, Any]:
+    def _parse_cli_output(
+        self,
+        stdout: str,
+        *,
+        stream_callback: Any,
+        tool_names: list[str] | None = None,
+    ) -> dict[str, Any]:
         result_text = ""
         delta_text = ""
         usage: dict[str, int] = {}
         session_id = None
         is_error = False
         internal_tool_events: list[dict[str, Any]] = []
+        visible_tool_poison = False
         tool_names_by_id: dict[str, str] = {}
 
         for raw_line in stdout.splitlines():
@@ -1755,6 +2038,11 @@ class ClaudeCliRuntime:
                 continue
             if _is_internal_claude_cli_transcript_event(event):
                 continue
+            if any(
+                _looks_like_claude_cli_visible_tool_poison(fragment, tool_names=tool_names)
+                for fragment in _event_text_fragments(event)
+            ):
+                visible_tool_poison = True
 
             session_id = (
                 event.get("session_id")
@@ -1799,6 +2087,7 @@ class ClaudeCliRuntime:
             "session_id": session_id if isinstance(session_id, str) and session_id.strip() else None,
             "is_error": is_error,
             "internal_tool_events": internal_tool_events,
+            "visible_tool_poison": visible_tool_poison,
         }
 
     def _extract_internal_tool_events(
@@ -1908,6 +2197,26 @@ class ClaudeCliRuntime:
             return _strip_legacy_hermes_tool_markup(content_block["text"])
         return ""
 
+    def _extract_raw_message_text(self, event: dict[str, Any]) -> str | None:
+        if _is_internal_claude_cli_transcript_event(event):
+            return None
+        delta = event.get("delta")
+        if isinstance(delta, dict) and isinstance(delta.get("text"), str):
+            return delta["text"]
+        message = event.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, list):
+                return "".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+        content_block = event.get("content_block")
+        if isinstance(content_block, dict) and isinstance(content_block.get("text"), str):
+            return content_block["text"]
+        return None
+
     def _merge_usage(self, current: dict[str, int], raw: dict[str, Any]) -> dict[str, int]:
         merged = dict(current)
         mapping = {
@@ -1955,6 +2264,12 @@ class ClaudeCliRuntime:
         return SimpleNamespace(
             id="claude-cli-response",
             model=model or "claude-cli",
-            choices=[SimpleNamespace(index=0, message=message, finish_reason="stop")],
+            choices=[
+                SimpleNamespace(
+                    index=0,
+                    message=message,
+                    finish_reason="stop",
+                )
+            ],
             usage=usage,
         )

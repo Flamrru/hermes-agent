@@ -3,6 +3,162 @@
 Private Dio Hermes fork notes for follow-up fixes. Do not use this file as an
 upstream PR checklist without re-auditing against the private branch.
 
+## 2026-06-08 Claude CLI Tool-Simulation Recovery
+
+Status: root cause found; second runtime fix implemented locally after direct
+tool-surface repro. Gateway restart and multi-turn live smokes still pending.
+
+Trigger:
+
+- Telegram usage/skill turns on 2026-06-08 regressed after the visible
+  tool-markup fixes. Hermes still launched Claude CLI with `tools=30`,
+  `--mcp-config`, and `--allowedTools mcp__hermes__*`, but Claude emitted no
+  structured `tool_use` blocks and instead produced visible text such as
+  `<system>Tool ran without output.</system>` hundreds of times.
+- The bad turn burned roughly 30K completion tokens for only a short visible
+  answer. Hermes logged `tool_turns=0`, proving this was not a real Hermes MCP
+  execution path.
+- Earlier false answers claiming "only LSP / no terminal" came from Claude
+  Code self-model contamination, not from the Hermes tool catalog. The runtime
+  logs for those turns still showed `tools=30`.
+
+Plan:
+
+1. Stop treating visible Claude-Code-style tool text as recoverable execution.
+   Real work must come through structured MCP `tool_use` blocks.
+2. Treat visible `<system>Tool ran without output.</system>`, repeated
+   no-output system markers, and false "only LSP / no terminal" tool-denial
+   claims as Claude CLI transcript poison. Strip them from visible output,
+   mark the CLI session stale, and avoid saving/resuming that binding.
+3. Narrow or remove broad visible-text-to-tool-call salvage so normal Hermes
+   behavior stays native: Claude must call Hermes MCP tools, not simulate tool
+   output in assistant text.
+4. Add regression tests that prove the poison text is not streamed/finalized as
+   a successful answer and that clean structured MCP tool calls still pass.
+5. Restart Gateway only after local tests pass, then run several natural
+   Telegram-shaped turns that include skill loading, terminal/file/search,
+   `/new` resume behavior, and a human-style usage/debug request. Evidence must
+   show real `tool_turns > 0` where tools are expected and normal
+   `mode=resume`/`delta_messages=1` on follow-ups.
+
+Progress:
+
+- 2026-06-08 06:xx: Reproduced from logs/state DB/Claude JSONL. Root issue is
+  visible Claude CLI tool simulation, not missing Hermes MCP registration.
+- 2026-06-08 06:xx: Removed broad visible-text-to-`tool_calls` salvage. Main
+  Hermes turns now suppress visible tool-simulation text, drop the poisoned CLI
+  binding, and retry once fresh. Repeated poison raises instead of saving a bad
+  session. Tool-less auxiliary calls still strip visible tool text without MCP
+  args or execution.
+- 2026-06-08 06:xx: `tests/agent/test_claude_cli_runtime.py -q` passed
+  (`57 passed`). Live Gateway smokes still need to validate the running
+  service process.
+- 2026-06-08 06:40: First post-restart smoke proved the guard works but also
+  exposed the underlying prompt issue: Claude Code 2.1.168 repeatedly emitted
+  malformed XML `<invoke name="bash">` / `<invoke name="hermes - Bash (MCP)">`
+  text with `stop_reason=tool_use` instead of structured MCP `tool_use`.
+  Runtime contract bumped to `system-prompt-v5-native-mcp-tools-opus-1m`; the
+  Claude CLI system-prompt layer now lists exact `mcp__hermes__...` tool names
+  and explicitly rejects `bash`, `terminal`, `hermes - Bash`, XML invoke blocks,
+  Markdown tool fences, JSON snippets, and shell-code fences as execution.
+- 2026-06-08 06:44: A follow-up internal smoke reused an older synthetic
+  session that already contained visible Bash-fence tool simulation. The guard
+  was extended to treat shell-code fences plus tool self-comments such as "nur
+  Text statt echte Tool-Calls" or "Hermes MCP Tools" as poison too, so old
+  smoke/user transcripts do not keep teaching Claude the fake format. Runtime
+  tests: `61 passed`.
+- 2026-06-08 07:xx: Direct Claude CLI 2.1.168 repro isolated the actual flag
+  regression. With Hermes MCP enabled and the old command shape
+  `--tools "" --disable-slash-commands --mcp-config ... --allowedTools
+  mcp__hermes__*`, Claude produced **zero** structured MCP `tool_use` events
+  and wrote visible fake tool text (`mcp__hermes__write_file`,
+  `function_results:`); the marker file was not created. The same prompt with
+  `--tools ""` removed produced real structured calls:
+  `mcp__hermes__write_file`, `mcp__hermes__read_file`, and
+  `mcp__hermes__search_files`, and the marker existed. Intermediate runtime
+  fix: tool-enabled Claude CLI calls omitted `--tools` and relied on
+  `--strict-mcp-config` + `--allowedTools mcp__hermes__*`; tool-less auxiliary
+  calls still passed `--tools ""`. This restored MCP but exposed native Bash,
+  so it was superseded by the `--tools ToolSearch` v7 fix below.
+- 2026-06-08 07:xx: Second direct Claude CLI 2.1.168 tool-surface repro tested
+  four flag shapes. `--tools ToolSearch`, `--tools ToolSearch,LSP`,
+  `--disallowedTools Bash`, and a broader native-tool disallow list all
+  preserved structured Hermes MCP calls. The smallest parity-preserving choice
+  is `--tools ToolSearch`: Claude can inspect the MCP surface, but native
+  Bash/Read/Write/Edit/browser tools are not exposed. Runtime fix: tool-enabled
+  Claude CLI MCP calls now pass `--tools ToolSearch`, plus `--mcp-config`,
+  `--strict-mcp-config`, and `--allowedTools mcp__hermes__*`. Tool-less
+  auxiliary calls still pass `--tools ""`. Runtime contract bumped to
+  `system-prompt-v7-mcp-toolsearch-opus-1m`.
+- 2026-06-08 07:05-07:12: Gateway restarted and live synthetic Telegram
+  smokes passed through the running Gateway/Claude-CLI/Hermes-MCP pipeline.
+  Markers: `HERMES_V7_CLEAN_01`, `HERMES_V7_FOLLOWUP_02`,
+  `HERMES_V7_NEW_03`, `HERMES_V7_RESUME_AFTER_NEW_04`,
+  `HERMES_V7_SKILL_05`, `HERMES_V7_BROWSER_06`,
+  `HERMES_V7_SESSION_SEARCH_07`, `HERMES_V7_FINAL_RESUME_08`.
+  Covered file write/read/search, follow-up resume, `/new` approval/reset,
+  post-reset resume, `skills_list`/`skill_view`, `browser_navigate`,
+  `session_search`, title auxiliary, and background skill review scheduling.
+  Healthy log shape: normal follow-ups used `mode=resume` and
+  `delta_messages=1` with `context_changed=False` / `prefix_changed=False`.
+  Claude JSONL for the long test session contained only `ToolSearch` and
+  `mcp__hermes__...` structured tool calls, with no native bad tools, no
+  visible `<invoke>`/`function_results` artifacts, and no compact events.
+  Final health sample: `status=healthy`, cache share 89.5%. Background skill
+  review triggered after the tool counter threshold and completed with no
+  actions.
+
+## 2026-06-07 Visible Tool-Markup Regression
+
+Source logs:
+
+- `/Users/dio/.hermes/logs/agent.log`
+- `/Users/dio/.claude/projects/-Users-dio-clawd/*.jsonl`
+
+Finding:
+
+- Claude CLI 2.1.168 can still make real Hermes MCP tool calls. A healthy
+  routed session (`832615d9-ce0b-4ef1-8d76-3084374e2ea6`) produced structured
+  `tool_use` entries such as `mcp__hermes__terminal` and
+  `mcp__hermes__skill_manage`.
+- The broken turns were not missing MCP globally. They contained visible
+  assistant text that imitated tools instead of calling them:
+  `<invoke name="hermes:terminal">...`,
+  `<invoke name="terminal">...`, `<invoke name="mcp__hermes__...">...`,
+  Markdown `tool` fences, and visible shell-code fences followed by text like
+  `Lass mich das ausführen`.
+- Claude CLI then injected an internal meta user message:
+  `Your tool call was malformed and could not be parsed. Please retry.`
+- Because those assistant-visible artifacts can be replayed on a later fresh
+  Claude CLI session, they poison the model toward writing fake tool syntax
+  instead of using the live MCP bridge.
+
+Fix landed:
+
+- Keep the Hermes-native architecture unchanged: `--system-prompt`, Claude Code
+  slash commands disabled, Hermes MCP bridge enabled. For MCP-enabled turns,
+  never use `--tools ""`; with Claude Code 2.1.168 use `--tools ToolSearch`
+  plus the MCP allowlist so actual execution stays in Hermes MCP.
+- Extend Claude CLI text-artifact hygiene so visible `mcp__hermes__` XML,
+  naked `<invoke name="terminal">` XML, Markdown tool fences, and
+  malformed-tool meta messages are stripped from assistant history, live
+  stream, and final text.
+- Superseded by the 2026-06-08 recovery: an initial fix converted legacy
+  visible tool markup into normal Hermes `tool_calls` when the tool name was
+  enabled. That proved too permissive because it let poisoned Claude Code
+  self-simulation survive as a seemingly valid turn. The runtime now requires
+  structured MCP `tool_use` events and retries fresh on visible tool
+  simulation instead of executing visible text.
+- Treat Claude JSONL sessions containing those artifacts as stale, so Gateway
+  starts a clean CLI session instead of resuming poisoned context.
+- Add a soft execution contract to the Claude CLI system prompt: visible shell
+  commands/code/XML/JSON are not tool execution, and filesystem/shell/browser
+  work may only be claimed after a real Hermes tool result.
+- Structured JSONL `tool_use` events named `mcp__hermes__...` remain valid and
+  are still shadow-persisted/audited as real Hermes MCP tool calls.
+- Tool-less auxiliary calls such as title generation strip visible tool text
+  but never execute it.
+
 ## 2026-05-31 Audit
 
 Source logs:
@@ -523,9 +679,9 @@ Open findings to fix or decide:
      `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` is set in the Hermes process
      environment. This is intentionally Opus-only; Sonnet 1M can still be
      requested explicitly as `sonnet[1m]` or a full Sonnet model with `[1m]`.
-   - Runtime contract is now
-     `system-prompt-v4-native-tools-disabled-opus-1m`, so old bare-Opus CLI
-     bindings do not silently resume into the previous context variant.
+   - Runtime contract was bumped at that point so old bare-Opus CLI bindings do
+     not silently resume into the previous context variant. The current
+     contract is recorded in the runbook snapshot.
    - Claude Code internal compact transcript events are filtered before live
      streaming, final text fallback, and shadow tool-event ingestion. Bound
      sessions whose JSONL already contains compact markers are started fresh;
