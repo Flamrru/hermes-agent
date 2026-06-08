@@ -60,8 +60,10 @@ the detailed chronology below, but do not duplicate it here.
   local commands...` are also internal CLI artifacts. They must be skipped from
   CLI meta-events and stripped from assistant-visible stream/final/history text.
 - Image bridge behavior fixed 2026-06-05:
-  - Existing Claude CLI image hydration remains correct: structured image parts
-    are materialized to files and passed as `@/absolute/path`, not raw base64.
+  - Claude CLI image hydration keeps structured image parts out of text
+    prompts: data images are materialized to stable files, and image turns are
+    sent to Claude Code with `--input-format stream-json` SDK image blocks so
+    the main Opus call sees pixels directly.
   - A TUI/Desktop-Web `@file:/Users/.../Downloads/...png` reference from a
     remote MacBook can be blocked as outside the Mac Mini workspace. That means
     the main Claude CLI turn logs `cli_images=0`; the image was not transported
@@ -81,8 +83,13 @@ the detailed chronology below, but do not duplicate it here.
   - User-attached images should be shown to the active main model directly
     whenever native image routing is available (`cli_images=1` for Claude CLI).
     For that current image turn, do not advertise `vision_analyze` in the main
-    request; it is a fallback/tool path, not the first-choice path for user
-    attachments the main model can already see.
+    request; it is a fallback/tool path, not an acceptable replacement for
+    direct Opus pixel input unless the user explicitly asks for that route.
+  - 2026-06-08 live audit fix: a TUI/SDK-print image turn logged
+    `cli_images=1` and wrote a valid `@/absolute/path` image ref, but Claude
+    Code treated the ref as text and replied that it could not open the image.
+    The fix is structured streaming input, not a silent `vision_analyze`
+    fallback.
   - `vision_analyze` keeps native multimodal tool results for native API
     providers, but the Claude CLI tool-result path is forced through the
     auxiliary text path. The Claude-CLI parent tool proxy also strips any
@@ -341,7 +348,11 @@ Image and browser vision behavior:
 
 - Structured image parts must not become raw base64 prompt text.
 - Data images must be written as content-addressed files under `.hermes-claude-cli-images/`.
-- Claude CLI prompt should receive image refs as `@/absolute/path/to/image.png`.
+- Claude CLI image turns must use `--input-format stream-json` with SDK
+  `image` blocks. Text-only turns should keep normal text stdin for cache/resume
+  stability.
+- `vision_analyze` is not a permanent substitute for user-attached image turns
+  when the target is direct Opus multimodal analysis.
 - Logs for browser vision should show `cli_images=1`.
 - `prompt_chars` for vision should stay small, not hundreds of thousands.
 - Remote Desktop-Web / browser clipboard images must upload bytes to the

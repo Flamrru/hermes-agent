@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import subprocess
@@ -68,6 +69,7 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert "--resume" not in cmd
     assert cmd[cmd.index("--tools") + 1] == "ToolSearch"
     assert "--disable-slash-commands" in cmd
+    assert "--input-format" not in cmd
     assert "--system-prompt" in cmd
     system_prompt = cmd[cmd.index("--system-prompt") + 1]
     assert "stable system" in system_prompt
@@ -1579,7 +1581,19 @@ def test_runtime_hydrates_file_image_blocks_for_cli_prompt(tmp_path, monkeypatch
             tools=[],
         )
 
-    assert f"@{image_path}" in captured["input"]
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--input-format") + 1] == "stream-json"
+    payload = json.loads(captured["input"])
+    assert payload["type"] == "user"
+    blocks = payload["message"]["content"]
+    text = "\n".join(block.get("text", "") for block in blocks if block.get("type") == "text")
+    images = [block for block in blocks if block.get("type") == "image"]
+    assert "Describe this image." in text
+    assert len(images) == 1
+    assert images[0]["source"]["type"] == "base64"
+    assert images[0]["source"]["media_type"] == "image/png"
+    assert base64.b64decode(images[0]["source"]["data"]) == b"fake-png"
+    assert f"@{image_path}" not in captured["input"]
     assert image_path.as_uri() not in captured["input"]
     assert all(image_path.as_uri() not in arg for arg in captured["cmd"])
 
@@ -1589,6 +1603,7 @@ def test_runtime_materializes_data_image_blocks_without_prompt_base64(tmp_path, 
     captured = {}
 
     def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
         captured["input"] = kwargs.get("input")
         return SimpleNamespace(
             returncode=0,
@@ -1615,9 +1630,17 @@ def test_runtime_materializes_data_image_blocks_without_prompt_base64(tmp_path, 
             tools=[],
         )
 
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--input-format") + 1] == "stream-json"
     assert "data:image" not in captured["input"]
-    assert "aGVsbG8=" not in captured["input"]
-    assert "@/" in captured["input"]
+    payload = json.loads(captured["input"])
+    blocks = payload["message"]["content"]
+    text = "\n".join(block.get("text", "") for block in blocks if block.get("type") == "text")
+    images = [block for block in blocks if block.get("type") == "image"]
+    assert "aGVsbG8=" not in text
+    assert len(images) == 1
+    assert images[0]["source"]["media_type"] == "image/png"
+    assert images[0]["source"]["data"] == "aGVsbG8="
     hydrated = next((tmp_path / ".hermes-claude-cli-images").glob("*.png"))
     assert hydrated.read_bytes() == b"hello"
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import base64
 import binascii
@@ -611,13 +612,122 @@ def _image_ref_from_content_part(item: dict[str, Any]) -> Any:
     return item.get("url") or item.get("path")
 
 
+def _mime_for_image_path(path: Path) -> str:
+    guessed, _ = mimetypes.guess_type(str(path))
+    if guessed and str(guessed).startswith("image/"):
+        return str(guessed)
+    suffix = path.suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".gif": "image/gif",
+        ".webp": "image/webp",
+        ".bmp": "image/bmp",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+    }.get(suffix, "image/png")
+
+
+def _validated_base64_image(data: str) -> str:
+    try:
+        raw = base64.b64decode(str(data or ""), validate=True)
+    except binascii.Error as exc:
+        raise ValueError("Claude CLI image payload contains invalid base64") from exc
+    max_bytes = _max_cli_image_bytes()
+    if len(raw) > max_bytes:
+        raise ValueError(
+            f"Claude CLI image payload is {len(raw)} bytes, exceeding "
+            f"HERMES_CLAUDE_CLI_MAX_IMAGE_BYTES={max_bytes}"
+        )
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _claude_cli_image_block_from_ref(ref: Any) -> dict[str, Any] | None:
+    """Convert a Hermes image ref into Claude Code streaming-input image block.
+
+    Claude Code's single-message/text stdin path does not support direct image
+    attachments. For image turns we use stream-json input with SDK-style image
+    blocks so the main Opus call receives pixels, not an OCR/text summary.
+    """
+    if isinstance(ref, dict) and ref.get("base64"):
+        mime = str(ref.get("mime") or "image/png")
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": _validated_base64_image(str(ref.get("base64") or "")),
+            },
+        }
+
+    value = str(ref or "").strip()
+    if not value:
+        return None
+
+    if value.startswith(_DATA_IMAGE_PREFIX):
+        parsed = _parse_data_image_url(value)
+        if parsed is None:
+            raise ValueError("Claude CLI image payload is not a valid data:image URL")
+        mime, data = parsed
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime,
+                "data": _validated_base64_image(data),
+            },
+        }
+
+    file_path = _file_url_to_path(value) if value.startswith("file:") else value
+    if file_path:
+        path = Path(file_path).expanduser()
+        if path.exists() and path.is_file():
+            raw = path.read_bytes()
+            max_bytes = _max_cli_image_bytes()
+            if len(raw) > max_bytes:
+                raise ValueError(
+                    f"Claude CLI image payload is {len(raw)} bytes, exceeding "
+                    f"HERMES_CLAUDE_CLI_MAX_IMAGE_BYTES={max_bytes}"
+                )
+            return {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": _mime_for_image_path(path),
+                    "data": base64.b64encode(raw).decode("ascii"),
+                },
+            }
+
+    return None
+
+
+def _merge_stream_text_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text":
+            text = str(block.get("text") or "")
+            if not text:
+                continue
+            if merged and merged[-1].get("type") == "text":
+                previous = str(merged[-1].get("text") or "")
+                merged[-1]["text"] = f"{previous}\n{text}" if previous else text
+            else:
+                merged.append({"type": "text", "text": text})
+        else:
+            merged.append(block)
+    return merged
+
+
 class _ClaudeCliImageHydrator:
     """Materialize structured image parts into stable files for Claude CLI.
 
-    Claude Code CLI does not expose a stable API-compatible image block surface.
-    The least lossy transport that matches OpenClaw's current strategy is to
-    write base64 image bytes to a content-addressed workspace file and refer to
-    that file with an @-prefixed path in the text prompt.
+    Data image bytes are written to a content-addressed workspace file first so
+    Hermes keeps a stable audit/dedupe path and never emits raw data URLs in the
+    text prompt. Image turns then convert those files into Claude Code streaming
+    input image blocks so the main model receives pixels directly.
     """
 
     def __init__(self, workspace_dir: str):
@@ -651,6 +761,12 @@ class _ClaudeCliImageHydrator:
         # Remote URLs are intentionally kept small. They are not equivalent to
         # native image input, but they are safe and do not burn base64 tokens.
         return f"[image URL: {value}]"
+
+    def stream_image_block_for(self, ref: Any) -> dict[str, Any] | None:
+        prompt_ref = self.prompt_ref_for(ref)
+        if not prompt_ref.startswith("@"):
+            return None
+        return _claude_cli_image_block_from_ref(prompt_ref[1:])
 
     def _write_base64(self, data: str, mime: str) -> str:
         try:
@@ -746,6 +862,150 @@ def _messages_to_prompt(
             label = "User"
         chunks.append(f"{label}:\n{content}")
     return "\n\n".join(chunks).strip()
+
+
+def _content_to_stream_blocks(
+    content: Any,
+    image_hydrator: _ClaudeCliImageHydrator,
+) -> tuple[list[dict[str, Any]], int]:
+    if content is None:
+        return [], 0
+    blocks: list[dict[str, Any]] = []
+    image_count = 0
+
+    def _append_text(text: Any) -> None:
+        value = str(text or "")
+        if not value:
+            return
+        if _DATA_IMAGE_PREFIX in value:
+            raise ValueError("Claude CLI stream text contains a raw data:image payload")
+        blocks.append({"type": "text", "text": value})
+
+    if isinstance(content, str):
+        _append_text(content)
+        return _merge_stream_text_blocks(blocks), image_count
+
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, str):
+                _append_text(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type in {"text", "input_text"}:
+                _append_text(item.get("text", ""))
+                continue
+            if item_type in {"image_url", "input_image", "image"}:
+                ref = _image_ref_from_content_part(item)
+                image_block = image_hydrator.stream_image_block_for(ref)
+                if image_block is not None:
+                    blocks.append(image_block)
+                    image_count += 1
+                else:
+                    _append_text(image_hydrator.prompt_ref_for(ref))
+                continue
+            _append_text(_json_dumps_stable(item))
+        return _merge_stream_text_blocks(blocks), image_count
+
+    _append_text(content)
+    return _merge_stream_text_blocks(blocks), image_count
+
+
+def _label_for_prompt_role(role: str, msg: dict[str, Any]) -> str:
+    if role == "assistant":
+        return "Assistant"
+    if role == "tool":
+        return f"Tool {msg.get('name') or msg.get('tool_call_id') or ''}".strip()
+    return "User"
+
+
+def _prefix_stream_blocks_with_label(
+    blocks: list[dict[str, Any]],
+    label: str,
+    *,
+    leading_separator: bool,
+) -> list[dict[str, Any]]:
+    if not blocks:
+        return []
+    prefix = f"{label}:\n"
+    if leading_separator:
+        prefix = "\n\n" + prefix
+    first = blocks[0]
+    if first.get("type") == "text":
+        first = dict(first)
+        first["text"] = prefix + str(first.get("text") or "")
+        return [first, *blocks[1:]]
+    return [{"type": "text", "text": prefix.rstrip()}, *blocks]
+
+
+def _messages_to_stream_json_input(
+    messages: Iterable[dict[str, Any]],
+    image_hydrator: _ClaudeCliImageHydrator,
+) -> tuple[str, int, int]:
+    stream_blocks: list[dict[str, Any]] = []
+    image_count = 0
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip() or "user"
+        if role == "system":
+            continue
+        blocks, new_images = _content_to_stream_blocks(msg.get("content"), image_hydrator)
+        if role == "assistant":
+            cleaned_blocks: list[dict[str, Any]] = []
+            for block in blocks:
+                if block.get("type") == "text":
+                    text = _strip_legacy_hermes_tool_markup(str(block.get("text") or "")).strip()
+                    if text:
+                        cleaned_blocks.append({"type": "text", "text": text})
+                else:
+                    cleaned_blocks.append(block)
+            blocks = _merge_stream_text_blocks(cleaned_blocks)
+        if not blocks:
+            continue
+        label = _label_for_prompt_role(role, msg)
+        stream_blocks.extend(
+            _prefix_stream_blocks_with_label(
+                blocks,
+                label,
+                leading_separator=bool(stream_blocks),
+            )
+        )
+        image_count += new_images
+
+    if image_count <= 0:
+        return "", 0, 0
+    stream_blocks = _merge_stream_text_blocks(stream_blocks)
+    prompt_chars = sum(len(str(block.get("text") or "")) for block in stream_blocks if block.get("type") == "text")
+    payload = {
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": stream_blocks,
+        },
+        "parent_tool_use_id": None,
+    }
+    return json.dumps(payload, ensure_ascii=False) + "\n", image_count, prompt_chars
+
+
+def _prepare_claude_cli_input(
+    messages: Iterable[dict[str, Any]],
+    cwd: str,
+) -> tuple[str, str, int, int]:
+    image_hydrator = _ClaudeCliImageHydrator(cwd)
+    stream_input, image_count, prompt_chars = _messages_to_stream_json_input(messages, image_hydrator)
+    if image_count > 0:
+        if _DATA_IMAGE_PREFIX in stream_input:
+            raise RuntimeError("Claude CLI stream-json input contains a raw data:image payload")
+        return stream_input, "stream-json", prompt_chars, image_count
+
+    prompt_text = _messages_to_prompt(messages, image_hydrator=image_hydrator)
+    if not prompt_text:
+        prompt_text = "Continue."
+    if _DATA_IMAGE_PREFIX in prompt_text:
+        raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
+    return prompt_text, "text", len(prompt_text), len(image_hydrator.paths)
 
 
 def _claude_cli_mcp_tool_prompt(tool_names: Iterable[str] | None) -> str:
@@ -964,12 +1224,10 @@ class ClaudeCliRuntime:
             fresh_session_id = str(uuid.uuid4())
             system_text = _system_prompt_text(request_messages, tool_names=tool_names)
 
-        image_hydrator = _ClaudeCliImageHydrator(self.cwd)
-        prompt_text = _messages_to_prompt(prompt_messages, image_hydrator=image_hydrator)
-        if not prompt_text:
-            prompt_text = "Continue."
-        if _DATA_IMAGE_PREFIX in prompt_text:
-            raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
+        prompt_text, input_format, prompt_chars, cli_image_count = _prepare_claude_cli_input(
+            prompt_messages,
+            self.cwd,
+        )
 
         cli_effort = _claude_cli_effort_from_reasoning_config(reasoning_config)
         binding_jsonl_bytes, binding_jsonl_mtime = (
@@ -979,7 +1237,7 @@ class ClaudeCliRuntime:
         )
         logger.info(
             "Claude CLI runtime request: mode=%s model=%s messages=%d "
-            "delta_messages=%d prompt_chars=%d tools=%d session_key=%s "
+            "delta_messages=%d prompt_chars=%d input_format=%s tools=%d session_key=%s "
             "hermes_session_id=%s task_id=%s resume=%s fresh_reason=%s "
             "binding_session_id=%s sent_messages=%d context_hash=%s "
             "binding_context_hash=%s prefix_hash=%s binding_prefix_hash=%s "
@@ -993,7 +1251,8 @@ class ClaudeCliRuntime:
             normalized_model,
             len(request_messages),
             len(prompt_messages),
-            len(prompt_text),
+            prompt_chars,
+            input_format,
             len(tool_names),
             self.session_key,
             self.hermes_session_id,
@@ -1011,7 +1270,7 @@ class ClaudeCliRuntime:
             fresh_session_id or "",
             binding_jsonl_bytes,
             binding_jsonl_mtime,
-            len(image_hydrator.paths),
+            cli_image_count,
             cli_effort if cli_effort is not None else "",
             _format_context_hash_parts(context_hash_parts),
             _format_context_hash_parts(binding_context_parts),
@@ -1042,6 +1301,7 @@ class ClaudeCliRuntime:
             tool_progress_callback=tool_progress_callback,
             parent_tool_proxy_url=parent_tool_proxy_url,
             parent_tool_proxy_token=parent_tool_proxy_token,
+            input_format=input_format,
         )
         if isinstance(output, dict) and output.get("visible_tool_poison"):
             logger.warning(
@@ -1051,23 +1311,23 @@ class ClaudeCliRuntime:
                 self.session_key,
             )
             self._delete_binding()
-            retry_hydrator = _ClaudeCliImageHydrator(self.cwd)
-            retry_prompt_text = _messages_to_prompt(request_messages, image_hydrator=retry_hydrator)
-            if not retry_prompt_text:
-                retry_prompt_text = "Continue."
-            if _DATA_IMAGE_PREFIX in retry_prompt_text:
-                raise RuntimeError("Claude CLI prompt still contains raw data:image payload after hydration")
+            retry_prompt_text, retry_input_format, retry_prompt_chars, retry_cli_images = _prepare_claude_cli_input(
+                request_messages,
+                self.cwd,
+            )
             retry_session_id = str(uuid.uuid4())
             logger.info(
                 "Claude CLI visible tool-simulation retry: model=%s messages=%d "
-                "prompt_chars=%d tools=%d old_session_id=%s requested_session_id=%s cli_images=%d",
+                "prompt_chars=%d input_format=%s tools=%d old_session_id=%s "
+                "requested_session_id=%s cli_images=%d",
                 normalized_model,
                 len(request_messages),
-                len(retry_prompt_text),
+                retry_prompt_chars,
+                retry_input_format,
                 len(tool_names),
                 session_id or "",
                 retry_session_id,
-                len(retry_hydrator.paths),
+                retry_cli_images,
             )
             output, session_id = self._run_prompt(
                 retry_prompt_text,
@@ -1083,6 +1343,7 @@ class ClaudeCliRuntime:
                 tool_progress_callback=tool_progress_callback,
                 parent_tool_proxy_url=parent_tool_proxy_url,
                 parent_tool_proxy_token=parent_tool_proxy_token,
+                input_format=retry_input_format,
             )
             if isinstance(output, dict) and output.get("visible_tool_poison"):
                 self._delete_binding()
@@ -1328,6 +1589,7 @@ class ClaudeCliRuntime:
         tool_progress_callback: Any = None,
         parent_tool_proxy_url: str | None = None,
         parent_tool_proxy_token: str | None = None,
+        input_format: str = "text",
     ) -> tuple[dict[str, Any], str | None]:
         with tempfile.TemporaryDirectory(prefix="hermes-claude-cli-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -1353,6 +1615,7 @@ class ClaudeCliRuntime:
                 system_text=system_text,
                 resume_session_id=resume_session_id,
                 fresh_session_id=fresh_session_id,
+                input_format=input_format,
             )
             stop_progress = threading.Event()
             progress_thread = None
@@ -1865,9 +2128,13 @@ class ClaudeCliRuntime:
         system_text: str,
         resume_session_id: str | None,
         fresh_session_id: str | None,
+        input_format: str = "text",
     ) -> list[str]:
         command = [self.command, *self.args]
         command = self._ensure_flag_value(command, "--output-format", "stream-json")
+        command = self._remove_flag_value(command, "--input-format")
+        if input_format == "stream-json":
+            command = self._ensure_flag_value(command, "--input-format", "stream-json")
         command = self._ensure_flag(command, "--include-partial-messages")
         command = self._ensure_flag(command, "--verbose")
         command = self._ensure_flag_value(command, "--setting-sources", "user")

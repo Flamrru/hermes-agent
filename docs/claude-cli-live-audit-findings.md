@@ -718,9 +718,10 @@ Open findings to fix or decide:
      containing `data:image/png;base64,...`; Claude Code saved it to
      `tool-results/mcp-hermes-vision_analyze-*.txt` because the result was
      91,869 characters.
-   - Existing Claude CLI image hydration for normal message image parts remains
-     correct and must be preserved: data images become stable local files and
-     the CLI prompt gets `@/absolute/path`, with small `prompt_chars`.
+   - Existing Claude CLI image hydration for normal message image parts must
+     still avoid raw data URLs: data images become stable local files, but the
+     later 2026-06-08 audit showed `@/absolute/path` text alone is not a
+     reliable direct image attachment for Claude Code `--print`.
    - Fix direction:
      keep native API multimodal fast-paths, but prevent Claude-CLI MCP tool
      results from serializing image/base64 envelopes as text. Separately,
@@ -761,3 +762,26 @@ Open findings to fix or decide:
      one pasted image arriving as `cli_images=1`, `mode=resume`,
      `delta_messages=1`, and a small prompt, with tools still routed through
      Hermes MCP.
+   - 2026-06-08 regression:
+     latest TUI image turn had valid Mac Mini image files and logged
+     `cli_images=1`, but Claude Code's SDK/print transcript stored only the
+     text prompt plus `@/Users/dio/.hermes-claude-cli-images/...png`. The model
+     replied that it could not open the image and that only LSP/code tools were
+     available. Cause: `@path` prompt hydration kept token use low but did not
+     prove to be a reliable native image attachment in Claude Code
+     `--print`/stream-json mode. A `vision_analyze` fallback was considered and
+     rejected because the target behavior is direct Opus multimodal analysis,
+     not an auxiliary text description. Fix direction: use Claude Code
+     streaming input with SDK `image` blocks for image turns while keeping
+     text-only turns on the existing text stdin path.
+   - 2026-06-08 live validation after Gateway/dashboard restart:
+     Dashboard image E2E `HERMES_IMAGE_DIRECT_03` used `image.attach_bytes`
+     then `prompt.submit`; the main Claude CLI request logged
+     `input_format=stream-json`, `cli_images=1`, `tools=29`, and answered
+     `HERMES_IMAGE_DIRECT_03 OK`. Claude JSONL contained a user message with
+     `["text", "image"]` parts and an `image/png` base64 source. No
+     `vision_analyze` call or "can't open image" fallback appeared.
+     Telegram-shaped smokes `HERMES_IMAGE_BRIDGE_TOOL_04/05` also passed:
+     structured JSONL tool calls were `ToolSearch` plus
+     `mcp__hermes__terminal`, `write_file`, `read_file`, and `search_files`;
+     follow-up used `mode=resume`, `delta_messages=1`, `context_part_changes=none`.
