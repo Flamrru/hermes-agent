@@ -94,7 +94,10 @@ the detailed chronology below, but do not duplicate it here.
     providers, but the Claude CLI tool-result path is forced through the
     auxiliary text path. The Claude-CLI parent tool proxy also strips any
     future `data:image` text result before it can enter Claude Code history.
-- Remote Hermes Desktop on Dio's MacBook is deployable from the Mac Mini:
+- Remote Hermes Desktop on Dio's MacBook must be updated after every successful
+  private Hermes update/rebase, because this is the Desktop app Dio actually
+  uses. Treat the MacBook deploy as part of the update checklist, not as an
+  optional follow-up:
   - Use SSH alias `macbook` (`flamurrrustemi@100.64.172.55`), not the
     Tailscale device name `macbook-pro-3`.
   - Fresh local Desktop bundle path after build/pack:
@@ -104,6 +107,9 @@ the detailed chronology below, but do not duplicate it here.
     `CSC_IDENTITY_AUTO_DISCOVERY=false npm run builder -- --dir`.
   - Check the deployed build with
     `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+  - The deployed MacBook stamp must match the private branch HEAD commit that
+    passed update validation, and the app should be launched after deployment
+    so `pgrep -fl "Hermes.app|Hermes Helper"` confirms the new build is live.
   - Do not swap the MacBook Desktop app to a freshly rebased bundle while its
     remote Gateway/dashboard (`127.0.0.1:9119` through the SSH tunnel) is still
     running an older backend contract. Either restart the Mac Mini dashboard
@@ -1318,6 +1324,18 @@ Python Run-Agent / MCP / Gateway broader matrix: 1171 passed, 1 skipped, 1 warni
 Desktop type-check: passed
 Desktop focused Vitest: 50 passed
 Real worktree smoke after applying scratch HEAD: py_compile passed; 82 targeted tests passed
+```
+
+MacBook Desktop deploy:
+
+```text
+MacBook /Applications/Hermes.app deployed from local release/mac-arm64 bundle
+Deployed install-stamp commit: eff3da85126577b69148c6ef8292f087670cb933
+Deployed install-stamp branch: codex/claude-cli-provider
+Previous MacBook app backup: /Applications/Hermes.app.backup-20260608-210230
+MacBook app launched after deploy: passed
+MacBook 127.0.0.1:9119 SSH tunnel to Mac Mini dashboard: passed
+Mac Mini dashboard /api/status after restart: gateway_running=true
 ```
 
 Operator note: while applying the tested scratch HEAD, the main worktree was
