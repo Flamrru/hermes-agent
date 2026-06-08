@@ -222,6 +222,12 @@ the detailed chronology below, but do not duplicate it here.
   The long test session JSONL contained only `ToolSearch` and structured
   `mcp__hermes__...` calls, no native bad tools, no visible tool artifacts, and
   no compact events.
+- After any large Claude-CLI/Gateway/context/tool debugging change, do not
+  trust unit tests alone. Spend the tokens on real Telegram-shaped Gateway
+  turns before declaring the bot healthy: multi-turn fresh/resume, file/tools,
+  skills, browser/vision if touched, session_search, `/new`, caching/resume
+  logs, memory/background review if touched, and at least one natural short
+  follow-up after a larger tool-heavy turn.
 - Detailed audit notes and transient validation results belong in
   `docs/claude-cli-live-audit-findings.md` or the logs. Keep this snapshot
   compact and append only durable architecture/state changes here.
@@ -506,6 +512,26 @@ probe arbitrary live-system PIDs through `os.kill(pid, 0)`, because
 ## Live Smoke Test
 
 After restarting Hermes, test through Telegram.
+
+For large Claude-CLI/Gateway/tool/context fixes, Telegram-shaped live smokes
+are mandatory even if they burn tokens. The bot being reliable matters more
+than a cheap but unproven patch. Minimum matrix:
+
+- Fresh multi-tool turn: write/read/search or terminal/file/search.
+- Same-chat follow-up: verify `mode=resume`, `delta_messages=1`,
+  `context_changed=False`, `prefix_changed=False`.
+- `/new` path: reset/approve, then fresh turn, then resume follow-up.
+- Skills/self-knowledge: `skills_list` plus `skill_view` for a Hermes-relevant
+  skill.
+- Browser/vision when touched: browser navigation and, if image/vision changed,
+  `cli_images=1` or direct multimodal image evidence with small prompt chars.
+- Context/cache: inspect `cached_tokens` / `cache_write_tokens`, not just final
+  text.
+- Memory/background review when touched: prove the native nudge/review path is
+  scheduled/completed, or clearly document why it no-oped.
+- JSONL audit: confirm structured `mcp__hermes__...` tool calls, no native bad
+  tools, no visible `<invoke>` / `function_results` / false no-tool artifacts,
+  and no unexpected compact events.
 
 ### 0. Local Synthetic Bot Turn
 
