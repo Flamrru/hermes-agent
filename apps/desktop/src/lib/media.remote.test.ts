@@ -7,6 +7,8 @@ import { $connection } from '@/store/session'
 import {
   downloadGatewayMediaFile,
   filePathFromMediaPath,
+  gatewayFilePreviewPath,
+  gatewayFileTextPreview,
   gatewayMediaDataUrl,
   isRemoteGateway,
   mediaExternalUrl
@@ -150,5 +152,39 @@ describe('downloadGatewayMediaFile', () => {
 
     await expect(downloadGatewayMediaFile('/Users/me/project/report.md')).rejects.toThrow('403')
     expect(clickSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('gatewayFileTextPreview', () => {
+  const preview = {
+    binary: false,
+    byteSize: 12,
+    language: 'markdown',
+    path: '/home/u/clawd/note.md',
+    text: '# Note\n'
+  }
+
+  const api = vi.fn(async () => preview)
+
+  beforeEach(() => {
+    api.mockClear()
+    vi.stubGlobal('window', { hermesDesktop: { api } })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('builds the encoded preview endpoint path', () => {
+    expect(gatewayFilePreviewPath('file:///home/u/clawd/a%20b.md')).toBe(
+      '/api/file-preview?path=%2Fhome%2Fu%2Fclawd%2Fa%20b.md'
+    )
+  })
+
+  it('requests gateway text preview metadata', async () => {
+    await expect(gatewayFileTextPreview('/home/u/clawd/note.md')).resolves.toBe(preview)
+    expect(api).toHaveBeenCalledWith({
+      path: '/api/file-preview?path=%2Fhome%2Fu%2Fclawd%2Fnote.md'
+    })
   })
 })

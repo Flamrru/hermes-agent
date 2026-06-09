@@ -2005,6 +2005,15 @@ class AIAgent:
                             existing_counts = self._session_db_existing_message_fingerprint_counts()
                     except Exception as exc:
                         logger.debug("Session DB flush tail fingerprint check failed: %s", exc)
+            if existing_counts is not None:
+                logger.warning(
+                    "Session DB flush cursor invalid after message repair: "
+                    "session=%s last_idx=%s messages=%s; recovering assistant/tool rows by diff",
+                    self.session_id,
+                    last_idx,
+                    len(messages),
+                )
+            current_turn_user_idx = getattr(self, "_persist_user_message_idx", None)
 
             for _msg_idx, msg in enumerate(messages):
                 if not isinstance(msg, dict):
@@ -2028,10 +2037,6 @@ class AIAgent:
                 if id(msg) in history_ids or id(msg) in seed_ids:
                     msg[_DB_PERSISTED_MARKER] = True
                     continue
-                if msg.get("role") == "assistant" and msg.get("_claude_cli_internal_tool_events"):
-                    self._flush_claude_cli_internal_tool_events_to_session_db(
-                        msg.get("_claude_cli_internal_tool_events")
-                    )
                 payload = self._session_db_payload_for_message(msg)
                 # Apply the persist override to THIS row's written values only
                 # (never to the live dict). Match the original guard: text-only
@@ -2043,12 +2048,24 @@ class AIAgent:
                     if _ov_timestamp is not None:
                         payload["timestamp"] = _ov_timestamp
                 if existing_counts is not None:
+                    # Gateway/user rows are written before the agent's final
+                    # persist. When message repair shrinks or rewrites history,
+                    # replaying the repaired prompt list can otherwise append
+                    # old user turns as brand-new SQLite rows.
+                    if payload["role"] == "user" and existing_counts:
+                        if _msg_idx != current_turn_user_idx:
+                            msg[_DB_PERSISTED_MARKER] = True
+                            continue
                     fingerprint = self._session_db_payload_fingerprint(payload)
                     remaining = existing_counts.get(fingerprint, 0)
                     if remaining > 0:
                         existing_counts[fingerprint] = remaining - 1
                         msg[_DB_PERSISTED_MARKER] = True
                         continue
+                if payload["role"] == "assistant" and msg.get("_claude_cli_internal_tool_events"):
+                    self._flush_claude_cli_internal_tool_events_to_session_db(
+                        msg.get("_claude_cli_internal_tool_events")
+                    )
                 self._session_db.append_message(
                     session_id=self.session_id,
                     role=payload["role"],

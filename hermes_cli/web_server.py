@@ -1539,24 +1539,63 @@ def _fs_git_branch(cwd: str) -> str:
         return ""
 
 
+def _configured_terminal_cwd_root() -> Optional[Path]:
+    candidates = [os.environ.get("TERMINAL_CWD")]
+    try:
+        candidates.append(cfg_get(load_config(), "terminal", "cwd", default=None))
+    except Exception:
+        pass
+
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        value = os.path.expanduser(value.strip())
+        if not value or value in {".", "auto", "cwd"}:
+            continue
+        path = Path(value)
+        if not path.is_absolute():
+            continue
+        try:
+            return path.resolve()
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _workspace_read_roots(*, include_media_roots: bool = True) -> list[Path]:
+    roots: list[Path] = []
+    cwd_root = _configured_terminal_cwd_root()
+    if cwd_root is not None:
+        roots.append(cwd_root)
+    if include_media_roots:
+        home = get_hermes_home()
+        roots.extend([home / "images", home / "screenshots", home / "cache", home / "pastes"])
+
+    out: list[Path] = []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if resolved not in out:
+            out.append(resolved)
+    return out
+
+
+def _path_is_under_roots(target: Path, roots: list[Path]) -> bool:
+    return any(target == root or root in target.parents for root in roots)
+
+
 def _media_serve_roots() -> list[Path]:
     """Directories ``GET /api/media`` is allowed to read from.
 
     Confined to where the agent and attach pipeline actually write media on the
-    gateway host — its images dir and cache subtree. This stops an authenticated
-    client from reading image-extension files anywhere on disk (e.g. a renamed
-    key or a screenshot outside the cache) merely because the suffix passes the
+    gateway host — the configured terminal.cwd workspace plus Hermes' images
+    and cache subtrees. This stops an authenticated client from reading
+    image-extension files anywhere on disk merely because the suffix passes the
     allowlist.
     """
-    home = get_hermes_home()
-    roots = [home / "images", home / "screenshots", home / "cache"]
-    out: list[Path] = []
-    for root in roots:
-        try:
-            out.append(root.resolve())
-        except (OSError, RuntimeError):
-            continue
-    return out
+    return _workspace_read_roots(include_media_roots=True)
 
 
 @app.get("/api/media")
@@ -1580,7 +1619,7 @@ async def get_media(path: str):
         raise HTTPException(status_code=415, detail="Unsupported media type")
 
     roots = _media_serve_roots()
-    if not any(target == root or root in target.parents for root in roots):
+    if not _path_is_under_roots(target, roots):
         raise HTTPException(status_code=403, detail="Path outside media roots")
 
     if not target.is_file():
@@ -1590,6 +1629,38 @@ async def get_media(path: str):
 
     encoded = base64.b64encode(target.read_bytes()).decode("ascii")
     return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+
+
+@app.get("/api/file-preview")
+async def get_file_preview(path: str):
+    """Return a gateway-local text preview for files in the Hermes workspace.
+
+    Kept for older/private Desktop preview callers. Newer Desktop filesystem
+    surfaces use /api/fs/read-text directly.
+    """
+    target, st = _fs_regular_file(_fs_path(path))
+    roots = _workspace_read_roots(include_media_roots=True)
+    if not _path_is_under_roots(target, roots):
+        raise HTTPException(status_code=403, detail="Path outside workspace roots")
+
+    bytes_to_read = min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES)
+    try:
+        with target.open("rb") as handle:
+            data = handle.read(bytes_to_read)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="File is not readable")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
+
+    return {
+        "binary": _fs_looks_binary(data[:4096]),
+        "byteSize": st.st_size,
+        "language": _FS_PREVIEW_LANGUAGE_BY_EXT.get(target.suffix.lower(), "text"),
+        "mimeType": _fs_mime_type(target),
+        "path": str(target),
+        "text": data.decode("utf-8", errors="replace"),
+        "truncated": st.st_size > _FS_TEXT_PREVIEW_MAX_BYTES,
+    }
 
 
 def _canonical_path(path: Path, *, require_exists: bool = False) -> Path:

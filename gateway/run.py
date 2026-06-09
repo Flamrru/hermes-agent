@@ -857,6 +857,8 @@ def _build_gateway_agent_history(
         platform_message_id = msg.get("platform_message_id") or msg.get("message_id")
         if isinstance(platform_message_id, str) and platform_message_id.startswith(_CLAUDE_CLI_SHADOW_PLATFORM_PREFIX):
             continue
+        if msg.get("observed") and role in {"assistant", "tool"}:
+            continue
         content = msg.get("content")
         if inject_timestamps and role == "user" and isinstance(content, str):
             content = _render_msg_ts(content, msg.get("timestamp"), tz=_msg_tz)
@@ -17433,52 +17435,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             from agent.display import get_tool_emoji
             emoji = get_tool_emoji(tool_name, default="⚙️")
 
-            # Markdown-capable platforms render a terminal command as a fenced
-            # code block instead of the compact `terminal: "cmd…"` preview.
-            # Gated on the adapter's ``supports_code_blocks`` capability so
-            # plain-text platforms keep the short line.  No language tag is
-            # emitted — Slack mrkdwn renders the tag as a literal first code
-            # line ("bash"), and a bare fence renders correctly everywhere
-            # that supports blocks.
-            #
-            # Verbose mode shows the FULL command.  Non-verbose ("all"/"new")
-            # modes still wrap in a fence but truncate to a single line capped
-            # at ``tool_preview_length`` (default 40) so a long or multi-line
-            # command doesn't render as a huge block — matching the budget the
-            # non-terminal preview path already applies (#42634).
+            # Verbose mode can show the FULL terminal command as a fenced block
+            # on adapters that opt into code blocks. Non-verbose ("all"/"new")
+            # stays a compact single-line preview so long shell scripts do not
+            # become permanent giant Telegram/Slack bubbles.
             _code_block_full = None
-            _code_block_short = None
+            _terminal_command_preview = ""
             try:
                 _progress_adapter = self._adapter_for_source(source)
             except Exception:
                 _progress_adapter = None
             if (
-                getattr(_progress_adapter, "supports_code_blocks", False)
-                and tool_name == "terminal"
+                tool_name == "terminal"
                 and isinstance(args, dict)
                 and isinstance(args.get("command"), str)
                 and args["command"].strip()
             ):
-                from agent.display import get_tool_preview_max_len
                 _cmd_full = args["command"].rstrip()
-                # Consecutive terminal calls: drop the repeated
-                # "💻 terminal" header so back-to-back commands render as
-                # adjacent code blocks under a single header.
-                _block_header = (
-                    "" if last_was_terminal_block[0] else f"{emoji} {tool_name}\n"
-                )
-                _code_block_full = f"{_block_header}```\n{_cmd_full}\n```"
-                # Single-line, capped preview for non-verbose modes.
-                _pl = get_tool_preview_max_len()
-                _cap = _pl if _pl > 0 else 40
-                _lines = _cmd_full.splitlines()
-                _cmd_short = _lines[0] if _lines else _cmd_full
-                _multiline = len(_lines) > 1
-                if len(_cmd_short) > _cap:
-                    _cmd_short = _cmd_short[:_cap - 3] + "..."
-                elif _multiline:
-                    _cmd_short = _cmd_short + " ..."
-                _code_block_short = f"{_block_header}```\n{_cmd_short}\n```"
+                _terminal_command_preview = _cmd_full
+                if getattr(_progress_adapter, "supports_code_blocks", False):
+                    _code_block_full = f"{emoji} {tool_name}\n```\n{_cmd_full}\n```"
 
             # Verbose mode: show detailed arguments, respects tool_preview_length
             if progress_mode == "verbose":
@@ -17512,17 +17488,19 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             if _code_block_short is not None:
                 msg = _code_block_short
                 last_was_terminal_block[0] = True
-            elif preview:
+            elif preview or _terminal_command_preview:
                 from agent.display import (
                     get_tool_preview_max_len,
                     get_tool_verb,
                     tool_verb_connector,
                     verb_drops_preview,
                 )
+                progress_preview = preview or _terminal_command_preview
+                progress_preview = re.sub(r"\s+", " ", str(progress_preview)).strip()
                 _pl = get_tool_preview_max_len()
                 _cap = _pl if _pl > 0 else 40
-                if len(preview) > _cap:
-                    preview = preview[:_cap - 3] + "..."
+                if len(progress_preview) > _cap:
+                    progress_preview = progress_preview[:_cap - 3] + "..."
                 # Friendly labels: render a human-phrased line for built-in
                 # tools ("🔍 Searching the web for ...") by prefixing the verb
                 # onto the preview the callback already computed (so the
@@ -17533,9 +17511,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     if verb_drops_preview(tool_name):
                         msg = f"{emoji} {_verb}"
                     else:
-                        msg = f"{emoji} {_verb}{tool_verb_connector(tool_name)}{preview}"
+                        msg = f"{emoji} {_verb}{tool_verb_connector(tool_name)}{progress_preview}"
                 else:
-                    msg = f"{emoji} {tool_name}: \"{preview}\""
+                    msg = f"{emoji} {tool_name}: \"{progress_preview}\""
                 last_was_terminal_block[0] = False
             else:
                 msg = f"{emoji} {tool_name}..."

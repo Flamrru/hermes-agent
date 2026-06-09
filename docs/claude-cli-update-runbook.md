@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-08, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-09, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -58,6 +58,23 @@ the detailed chronology below, but do not duplicate it here.
   persisted history and looked forgetful. Fix was tail-fingerprint validation
   plus DB-diff recovery; Gateway `skip_db=True` stays intact to avoid duplicate
   transcript writes.
+- 2026-06-09 follow-up: recovery-by-diff must never append repaired/historic
+  `user` messages as new rows. Gateway already wrote user rows before final
+  agent persistence; recovery is only for missing assistant rows and real
+  Claude-CLI Hermes MCP shadow tool rows. If this regresses, old tasks can
+  replay as fresh user turns and create duplicate crons/files.
+- 2026-06-09 follow-up: recovery-by-diff must still persist the current turn's
+  user row during early turn-start persistence. Gateway skips its own SQLite
+  write when the agent has a `SessionDB`, so a stale flush cursor must skip
+  old/repaired user fragments but allow the live user row identified by
+  `_persist_user_message_idx`. If this regresses, state.db keeps assistant
+  finals but misses user turns, causing repeated alternation repair and
+  "forgot previous turn" behavior.
+- Claude-CLI shadow tool rows are audit/search data only. Replay must skip all
+  observed assistant/tool rows even if a legacy row lacks a `claude-cli:*`
+  platform id, and assistant replay text must strip stale Claude-CLI artifacts
+  such as `<invoke ...>`, `function_results:`, Markdown `tool` fences, and
+  local-command caveats.
 - Legacy visible Hermes/XML or copied Claude-CLI tool markup such as
   `<invoke name="hermes:bash">...</invoke>`,
   `<invoke name="terminal">...</invoke>`,
@@ -151,6 +168,12 @@ the detailed chronology below, but do not duplicate it here.
     TUI, Telegram, WhatsApp, etc., but deny noisy internal sources such as
     `cron` and `tool` so scheduled runs do not bury older chats. Cron history
     remains in `state.db` for audit/search.
+  - Remote Desktop file previews must read gateway-local workspace files over
+    authenticated REST, not Electron-local MacBook paths. Text/HTML previews
+    use `/api/file-preview` and images use `/api/media`; both are confined to
+    `terminal.cwd` plus Hermes media/cache roots. A MacBook error such as
+    `File preview failed: file does not exist` for a Mac Mini file means the
+    Desktop app/backend contract is stale or this bridge regressed.
 - Open context/compaction parity gap found and patched on 2026-06-04:
   - Claude Code CLI auto-compacted two routed live sessions before Hermes
     compressed them. The CLI injected `isCompactSummary: true` /
@@ -460,6 +483,11 @@ Hermes behavior:
 - Parent-tool-proxy MCP progress is a liveness signal. It should be tagged as
   proxied and must not be forwarded as a second visible tool event; the native
   Hermes tool executor already emits the visible start/complete events.
+- Telegram/Gateway `tool_progress=all` / `new` should show compact, one-line
+  tool previews. Full terminal commands or JSON args are only for
+  `tool_progress=verbose`; otherwise long shell scripts/code blocks become
+  permanent ugly Telegram bubbles even though the underlying tool call is
+  correct.
 - Claude CLI `stream-json` stdout must be read live, not only after process
   exit. Visible assistant text deltas should flow into Hermes'
   `stream_delta_callback`, while tool-use boundaries should close the current

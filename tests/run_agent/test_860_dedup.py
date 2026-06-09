@@ -253,6 +253,122 @@ class TestFlushDeduplication:
             finally:
                 db.close()
 
+    def test_flush_recovery_does_not_reappend_repaired_user_history(self):
+        """Recovery must not turn repaired old prompt fragments into new user rows."""
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            db = SessionDB(db_path=db_path)
+            try:
+                agent = self._make_agent(db)
+
+                already_persisted = [
+                    {"role": "user", "content": "create the SK checklist"},
+                    {"role": "assistant", "content": "The checklist is created."},
+                    {"role": "user", "content": "why did it create it again?"},
+                ]
+                agent._flush_messages_to_session_db(already_persisted, conversation_history=[])
+
+                # Simulate a stale cursor after message repair/compaction shrank
+                # the in-memory list and rewrote user history into a different
+                # prompt shape. Exact-fingerprint diffing alone would miss this.
+                agent._last_flushed_db_idx = 9
+
+                repaired = [
+                    {
+                        "role": "user",
+                        "content": (
+                            "create the SK checklist\n\n"
+                            "why did it create it again?\n\n"
+                            "current request after repair"
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": "It should not create another checklist.",
+                        "_claude_cli_internal_tool_events": [
+                            {
+                                "kind": "tool_call",
+                                "tool_call_id": "toolu_repair_2",
+                                "tool_name": "read_file",
+                                "arguments": {"path": "/tmp/sk.md"},
+                                "session_id": "claude-repair-session",
+                            },
+                            {
+                                "kind": "tool_result",
+                                "tool_call_id": "toolu_repair_2",
+                                "tool_name": "read_file",
+                                "content": "exists",
+                                "session_id": "claude-repair-session",
+                            },
+                        ],
+                    },
+                ]
+
+                agent._flush_messages_to_session_db(repaired, conversation_history=already_persisted[:2])
+                agent._flush_messages_to_session_db(repaired, conversation_history=already_persisted[:2])
+
+                rows = db.get_messages(agent.session_id)
+                user_rows = [row["content"] for row in rows if row["role"] == "user"]
+                assert user_rows == [
+                    "create the SK checklist",
+                    "why did it create it again?",
+                ]
+                assert rows[-1]["role"] == "assistant"
+                assert rows[-1]["content"] == "It should not create another checklist."
+                assert len([row for row in rows if row["role"] == "tool" and row["tool_name"] == "read_file"]) == 1
+                assert any(
+                    row["role"] == "assistant"
+                    and row["observed"] == 1
+                    and "read_file" in str(row["tool_calls"])
+                    for row in rows
+                )
+            finally:
+                db.close()
+
+    def test_flush_recovery_still_persists_current_turn_user(self):
+        """Turn-start recovery must not drop the live user message.
+
+        Gateway skips its own DB write when the agent has a SessionDB handle,
+        so the agent's early turn-start persistence is authoritative for the
+        current user row. If the previous turn left a stale flush cursor, the
+        diff-recovery path must still write that current user while skipping
+        older repaired user fragments.
+        """
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            db = SessionDB(db_path=db_path)
+            try:
+                agent = self._make_agent(db)
+
+                prior = [
+                    {"role": "user", "content": "old request"},
+                    {"role": "assistant", "content": "old answer"},
+                ]
+                agent._flush_messages_to_session_db(prior, conversation_history=[])
+
+                messages = [
+                    *prior,
+                    {"role": "user", "content": "new live request"},
+                ]
+                agent._last_flushed_db_idx = 9
+                agent._persist_user_message_idx = 2
+
+                agent._flush_messages_to_session_db(messages, conversation_history=prior)
+                agent._flush_messages_to_session_db(messages, conversation_history=prior)
+
+                rows = db.get_messages(agent.session_id)
+                assert [row["role"] for row in rows] == ["user", "assistant", "user"]
+                assert [row["content"] for row in rows if row["role"] == "user"] == [
+                    "old request",
+                    "new live request",
+                ]
+            finally:
+                db.close()
+
     def test_flush_reset_after_compression(self):
         """After compression creates a new session, flush index resets."""
         from hermes_state import SessionDB

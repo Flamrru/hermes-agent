@@ -971,8 +971,10 @@ def read_claude_code_credentials() -> Optional[Dict[str, Any]]:
       - If exactly one is non-expired, prefer that one. (Handles the case
         where Claude Code refreshes one source but not the other — observed
         in the wild on Claude Code 2.1.x.)
-      - Otherwise, prefer the source with the later ``expiresAt`` so that
-        any subsequent refresh uses the most recent ``refreshToken``.
+      - If both are valid, prefer the source with the later ``expiresAt``.
+      - If both are expired and the credentials file exists, prefer it over a
+        possibly unrelated local Keychain entry so custom profile roots can
+        refresh their own token.
 
     This intentionally excludes ~/.claude.json primaryApiKey. Opencode's
     subscription flow is OAuth/setup-token based with refreshable credentials,
@@ -991,8 +993,10 @@ def read_claude_code_credentials() -> Optional[Dict[str, Any]]:
             return kc_creds
         if file_valid and not kc_valid:
             return file_creds
-        # Both valid or both expired: prefer the later expiresAt so the
-        # downstream refresh path uses the freshest refresh_token.
+        if not kc_valid and not file_valid:
+            return file_creds
+        # Both valid: prefer the later expiresAt so the downstream refresh path
+        # uses the freshest refresh_token.
         kc_exp = kc_creds.get("expiresAt", 0) or 0
         file_exp = file_creds.get("expiresAt", 0) or 0
         return kc_creds if kc_exp >= file_exp else file_creds

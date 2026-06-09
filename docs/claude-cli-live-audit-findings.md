@@ -825,3 +825,71 @@ Open findings to fix or decide:
      structured JSONL tool calls were `ToolSearch` plus
      `mcp__hermes__terminal`, `write_file`, `read_file`, and `search_files`;
      follow-up used `mode=resume`, `delta_messages=1`, `context_part_changes=none`.
+
+5. 2026-06-09 follow-up regression:
+   - Session `20260607_195931_9dacc1cc` showed rows `7090`-`7098` appended as
+     active `user` rows even though they were old/repaired prompt fragments.
+     The corresponding Claude CLI binding
+     `db6c3bee0414f898708be305` had fallen back to `mode=fresh`,
+     `delta_messages=38`, `fresh_reason=no_new_messages`.
+   - Cause: the recovery diff guarded exact duplicate fingerprints, but a
+     repaired/merged user prompt has a different fingerprint from the original
+     persisted user rows. Recovery then treated old user text as new history.
+   - Fix: recovery-by-diff skips all `user` payloads and only appends missing
+     assistant/final rows plus real Claude-CLI Hermes MCP shadow tool events.
+     Tool shadow rows are written only after the assistant payload is known not
+     to be an existing duplicate.
+   - Live cleanup: rows `7090`-`7098` were set `active=0`, the bad binding
+     was removed from `~/.hermes/claude_cli_sessions.json`, and duplicate SK
+     one-shot crons `dd9244113ca8` / `cf5075075302` were paused. The current
+     file-backed SK reminder `bf82e289f511` remains enabled.
+
+6. 2026-06-09 follow-up before private push:
+   - User reported full/ugly tool-call dumps visible in Telegram. Audit found
+     two related issues:
+     - Claude-CLI shadow tool rows were correctly marked `observed=1`, but
+       replay/gateway guards were too dependent on perfect `claude-cli:*`
+       platform ids. Legacy observed assistant/tool rows without those ids
+       could still enter replay as rich tool messages.
+     - Normal Gateway `tool_progress=all/new` rendered terminal commands as
+       full fenced `bash` blocks on Markdown-capable platforms such as
+       Telegram. Full commands belong only in `verbose`; normal progress should
+       be compact and one-line.
+   - Fixes:
+     - `state.db` conversation replay skips all observed assistant/tool rows,
+       while keeping observed user rows for Telegram group context.
+     - Assistant replay strips legacy Claude-CLI visible artifacts (`<invoke>`,
+       Markdown `tool` fences, `function_results:`, local-command caveats) and
+       drops the row if only artifact residue remains.
+     - Gateway history builder also skips observed assistant/tool rows even if
+       legacy rows lack a shadow platform id.
+     - Gateway progress normalizes `all/new` previews to one line and clips
+       them; full terminal code blocks remain available in `verbose` only.
+   - Additional live-root cause found in the same session: after row `7229`,
+     several assistant finals existed without intervening persisted user rows.
+     Cause was the previous recovery rule skipping all user payloads. During
+     early turn-start persistence, Gateway has already delegated SQLite writes
+     to the agent, so the current user row must still be persisted even when
+     the flush cursor is stale. Recovery now skips only historic/repaired user
+     fragments and allows the current user row via `_persist_user_message_idx`.
+
+## 2026-06-09 Remote Desktop File Preview Audit
+
+1. Symptom:
+   - MacBook Hermes Desktop showed `File preview failed: file does not exist`
+     for files produced/read on the Mac Mini.
+
+2. Root cause:
+   - `LocalFilePreview` always used Electron IPC
+     `readFileDataUrl` / `readFileText`. In remote Desktop mode those IPC calls
+     read the MacBook filesystem, while Hermes agent files live under the Mac
+     Mini workspace (`terminal.cwd`, currently `/Users/dio/clawd`).
+
+3. Fix:
+   - Dashboard gained authenticated `GET /api/file-preview?path=...` for text
+     previews, capped at 512 KiB and restricted to `terminal.cwd` plus Hermes
+     media/cache roots.
+   - `/api/media` now also allows image files under `terminal.cwd`, still with
+     image-extension allowlist and 25 MiB cap.
+   - Remote Desktop preview first uses the Gateway REST bridge; local Electron
+     IPC remains fallback for local/older cases.

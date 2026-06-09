@@ -164,6 +164,7 @@ def _record_codex_app_server_usage(agent, turn) -> dict[str, Any]:
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
+        "context_total_tokens": total_tokens,
         "input_tokens": canonical_usage.input_tokens,
         "output_tokens": canonical_usage.output_tokens,
         "cache_read_tokens": canonical_usage.cache_read_tokens,

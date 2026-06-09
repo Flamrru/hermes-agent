@@ -1021,6 +1021,63 @@ class TestMessageStorage:
         assert isinstance(conversation[0].get("timestamp"), float)
         assert "observed" not in conversation[1]
 
+    def test_observed_assistant_tool_rows_are_not_replayed(self, db):
+        db.create_session(session_id="s1", source="telegram:-100")
+        db.append_message("s1", role="user", content="run smoke")
+        db.append_message(
+            "s1",
+            role="assistant",
+            content="",
+            tool_calls=[
+                {
+                    "id": "toolu_shadow",
+                    "type": "function",
+                    "function": {"name": "terminal", "arguments": "{}"},
+                }
+            ],
+            observed=True,
+        )
+        db.append_message(
+            "s1",
+            role="tool",
+            content="raw shadow result",
+            tool_name="terminal",
+            tool_call_id="toolu_shadow",
+            observed=True,
+        )
+        db.append_message("s1", role="assistant", content="done")
+
+        conversation = db.get_messages_as_conversation("s1")
+        assert [
+            {"role": row["role"], "content": row["content"]}
+            for row in conversation
+        ] == [
+            {"role": "user", "content": "run smoke"},
+            {"role": "assistant", "content": "done"},
+        ]
+        assert len(db.search_messages("raw shadow result")) == 1
+
+    def test_legacy_claude_cli_tool_markup_is_not_replayed(self, db):
+        db.create_session(session_id="s1", source="telegram:-100")
+        db.append_message("s1", role="user", content="use a skill")
+        db.append_message(
+            "s1",
+            role="assistant",
+            content='<br>\n<invoke name="hermes:skill_view">'
+            '<parameter name="name">macos-computer-use</parameter></invoke>',
+        )
+        db.append_message("s1", role="assistant", content="normal answer")
+
+        conversation = db.get_messages_as_conversation("s1")
+        assert [
+            {"role": row["role"], "content": row["content"]}
+            for row in conversation
+        ] == [
+            {"role": "user", "content": "use a skill"},
+            {"role": "assistant", "content": "normal answer"},
+        ]
+        assert len(db.search_messages("macos-computer-use")) == 1
+
     def test_tool_response_does_not_increment_tool_count(self, db):
         """Tool responses (role=tool) should not increment tool_call_count.
 

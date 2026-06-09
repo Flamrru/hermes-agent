@@ -59,6 +59,10 @@ class ProgressCaptureAdapter(BasePlatformAdapter):
         return {"id": chat_id}
 
 
+class MarkdownProgressCaptureAdapter(ProgressCaptureAdapter):
+    supports_code_blocks = True
+
+
 class SmallLimitProgressAdapter(ProgressCaptureAdapter):
     """Adapter with a tiny platform limit to exercise progress rollover."""
 
@@ -254,6 +258,29 @@ class ManyProgressLinesAgent:
         for idx in range(1, 8):
             cb("tool.started", "terminal", f"overflow-line-{idx}-" + "x" * 45, {})
         time.sleep(0.1)
+        return {
+            "final_response": "done",
+            "messages": [],
+            "api_calls": 1,
+        }
+
+
+class LongTerminalArgsAgent:
+    """Agent that emits terminal args without a separate preview."""
+    LONG_CMD = "python - <<'PY'\n" + "print('x')\n" * 40 + "PY"
+
+    def __init__(self, **kwargs):
+        self.tool_progress_callback = kwargs.get("tool_progress_callback")
+        self.tools = []
+
+    def run_conversation(self, message, conversation_history=None, task_id=None):
+        self.tool_progress_callback(
+            "tool.started",
+            "terminal",
+            None,
+            {"command": self.LONG_CMD},
+        )
+        time.sleep(0.35)
         return {
             "final_response": "done",
             "messages": [],
@@ -637,6 +664,49 @@ def test_all_mode_no_truncation_when_preview_fits(monkeypatch, tmp_path):
     content = adapter.sent[0]["content"]
     # With a 200-char cap, the 165-char command should NOT be truncated
     assert "..." not in content, f"Preview was truncated when it shouldn't be: {content}"
+
+
+@pytest.mark.asyncio
+async def test_all_mode_keeps_markdown_terminal_args_compact(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        LongTerminalArgsAgent,
+        session_id="sess-terminal-args-compact",
+        config_data={"display": {"tool_progress": "all", "tool_preview_length": 0}},
+        adapter_cls=MarkdownProgressCaptureAdapter,
+    )
+
+    assert result["final_response"] == "done"
+    assert adapter.sent
+    all_content = "\n".join(call["content"] for call in adapter.sent + adapter.edits)
+    assert "```bash" not in all_content
+    assert LongTerminalArgsAgent.LONG_CMD not in all_content
+
+    import re
+    match = re.search(r'terminal: "(.+?)"', all_content)
+    assert match, all_content
+    assert "\n" not in match.group(1)
+    assert len(match.group(1)) <= 40
+    assert match.group(1).endswith("...")
+
+
+@pytest.mark.asyncio
+async def test_verbose_mode_keeps_markdown_terminal_args_as_code_block(monkeypatch, tmp_path):
+    adapter, result = await _run_with_agent(
+        monkeypatch,
+        tmp_path,
+        LongTerminalArgsAgent,
+        session_id="sess-terminal-args-verbose",
+        config_data={"display": {"tool_progress": "verbose", "tool_preview_length": 0}},
+        adapter_cls=MarkdownProgressCaptureAdapter,
+    )
+
+    assert result["final_response"] == "done"
+    all_content = "\n".join(call["content"] for call in adapter.sent + adapter.edits)
+    assert "```" in all_content
+    assert "```bash" not in all_content
+    assert LongTerminalArgsAgent.LONG_CMD in all_content
 
 
 class CommentaryAgent:
@@ -1479,12 +1549,10 @@ class TerminalCommandAgent:
 
 
 @pytest.mark.asyncio
-async def test_terminal_progress_renders_fenced_code_block(monkeypatch, tmp_path):
-    """Terminal progress on a markdown-capable (supports_code_blocks) gateway
-    renders a bare fenced code block — no language tag (Slack mrkdwn would print
-    'bash' as a literal first code line).  In non-verbose ("all"/"new") mode the
-    command is collapsed to a single line capped at tool_preview_length so a long
-    or multi-line command doesn't render as a huge block (#42634)."""
+async def test_terminal_progress_all_mode_renders_compact_preview(monkeypatch, tmp_path):
+    """Terminal progress in non-verbose ("all"/"new") mode is collapsed to a
+    single quoted line capped at tool_preview_length so a long or multi-line
+    command does not render as a huge persistent chat bubble (#42634)."""
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
 
     fake_dotenv = types.ModuleType("dotenv")
@@ -1521,16 +1589,14 @@ async def test_terminal_progress_renders_fenced_code_block(monkeypatch, tmp_path
     assert result["final_response"] == "done"
     all_content = " ".join(call["content"] for call in adapter.sent)
     all_content += " ".join(call["content"] for call in adapter.edits)
-    # Bare fenced block, no language tag (no '```bash').
-    assert "```" in all_content
+    assert "```" not in all_content
     assert "```bash" not in all_content
-    # Non-verbose collapses to the first line + truncation marker — the later
-    # command lines must NOT appear (this was the "huge block" regression).
+    # Non-verbose collapses to one capped line — the later command lines must
+    # NOT appear (this was the "huge block" regression).
+    assert 'terminal: "' in all_content
     assert "set -euo pipefail" in all_content
     assert "npm install -g hyperframes@latest" not in all_content
     assert "node --version" not in all_content
-    # No truncated quoted preview for the terminal command.
-    assert 'terminal: "' not in all_content
 
 
 @pytest.mark.asyncio

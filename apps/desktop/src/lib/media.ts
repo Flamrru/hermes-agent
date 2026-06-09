@@ -146,6 +146,26 @@ export async function downloadGatewayMediaFile(path: string): Promise<void> {
   window.setTimeout(() => URL.revokeObjectURL(blobUrl), 30_000)
 }
 
+export function gatewayFilePreviewPath(path: string): string {
+  return `/api/file-preview?path=${encodeURIComponent(filePathFromMediaPath(path))}`
+}
+
+export interface GatewayFileTextPreviewResult {
+  binary?: boolean
+  byteSize?: number
+  language?: string
+  mimeType?: string
+  path: string
+  text: string
+  truncated?: boolean
+}
+
+export async function gatewayFileTextPreview(path: string): Promise<GatewayFileTextPreviewResult> {
+  return window.hermesDesktop!.api<GatewayFileTextPreviewResult>({
+    path: gatewayFilePreviewPath(path)
+  })
+}
+
 export function mediaDisplayLabel(path: string): string {
   const escaped = mediaName(path).replace(/[[\]\\]/g, '\\$&')
   const kind = mediaKind(path)
