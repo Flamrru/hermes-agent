@@ -100,7 +100,7 @@ class TestFlushAfterCompression:
                 f"Compression persistence bug: messages not written to SQLite."
             )
 
-    def test_flush_with_stale_history_loses_messages(self):
+    def test_flush_with_stale_history_recovers_by_db_diff(self):
         """Stale conversation_history no longer causes data loss."""
         from hermes_state import SessionDB
 

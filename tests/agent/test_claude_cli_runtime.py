@@ -997,6 +997,88 @@ def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch)
     assert normalized.claude_cli_internal_tool_events == events
 
 
+def test_runtime_ignores_toolsearch_results_in_internal_tool_events(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    def fake_run(cmd, **kwargs):
+        del cmd, kwargs
+        lines = [
+            {
+                "type": "assistant",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_search",
+                            "name": "ToolSearch",
+                            "input": {"query": "terminal"},
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_search",
+                            "content": "No matching deferred tools found",
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "assistant",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_hermes",
+                            "name": "mcp__hermes__terminal",
+                            "input": {"command": "echo ok"},
+                        }
+                    ]
+                },
+            },
+            {
+                "type": "user",
+                "session_id": "sess-tools",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_hermes",
+                            "content": "ok",
+                        }
+                    ]
+                },
+            },
+            {"type": "result", "result": "done", "session_id": "sess-tools"},
+        ]
+        return SimpleNamespace(
+            returncode=0,
+            stdout="\n".join(json.dumps(line) for line in lines) + "\n",
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use terminal"}],
+            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+        )
+
+    events = response.choices[0].message._claude_cli_internal_tool_events
+    assert [event["kind"] for event in events] == ["tool_call", "tool_result"]
+    assert [event["tool_name"] for event in events] == ["terminal", "terminal"]
+    assert {event["tool_call_id"] for event in events} == {"toolu_hermes"}
+
+
 def test_runtime_mcp_config_stabilizes_tool_names_from_request_tools(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}

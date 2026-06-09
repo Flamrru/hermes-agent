@@ -2402,6 +2402,8 @@ class ClaudeCliRuntime:
             elif part_type == "tool_result":
                 tool_call_id = str(part.get("tool_use_id") or part.get("toolUseId") or "").strip()
                 tool_name = tool_names_by_id.get(tool_call_id, "")
+                if not tool_name:
+                    continue
                 result_text = self._tool_result_text(part)
                 if not tool_call_id and not result_text:
                     continue

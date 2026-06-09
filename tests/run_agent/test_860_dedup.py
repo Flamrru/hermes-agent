@@ -175,10 +175,83 @@ class TestFlushDeduplication:
             assert len(db.search_messages("CLI_SHADOW_NEEDLE")) >= 1
 
             replay = db.get_messages_as_conversation(agent.session_id)
-            assert replay == [
+            assert [
+                {"role": row["role"], "content": row["content"]}
+                for row in replay
+            ] == [
                 {"role": "user", "content": "run the smoke"},
                 {"role": "assistant", "content": "done"},
             ]
+
+    def test_flush_recovers_after_repair_replaces_already_flushed_tail(self):
+        """Message repair can shrink/rewrite the list after the user row flushed.
+
+        A later final assistant at the same list length must still be persisted;
+        otherwise the next Gateway turn resumes without the answer it just sent.
+        """
+        from hermes_state import SessionDB
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            db = SessionDB(db_path=db_path)
+            try:
+                agent = self._make_agent(db)
+
+                before_repair = [
+                    {"role": "user", "content": "old question"},
+                    {"role": "assistant", "content": "old answer"},
+                    {"role": "user", "content": "set the cron jobs"},
+                ]
+                agent._flush_messages_to_session_db(before_repair, conversation_history=[])
+
+                assert agent._last_flushed_db_idx == 3
+                assert [row["content"] for row in db.get_messages(agent.session_id)] == [
+                    "old question",
+                    "old answer",
+                    "set the cron jobs",
+                ]
+
+                repaired_same_length = [
+                    {"role": "user", "content": "old question"},
+                    {"role": "user", "content": "set the cron jobs"},
+                    {
+                        "role": "assistant",
+                        "content": "Cron jobs are set.",
+                        "_claude_cli_internal_tool_events": [
+                            {
+                                "kind": "tool_call",
+                                "tool_call_id": "toolu_repair_1",
+                                "tool_name": "cron_create",
+                                "arguments": {"name": "daily"},
+                                "session_id": "claude-repair-session",
+                            },
+                            {
+                                "kind": "tool_result",
+                                "tool_call_id": "toolu_repair_1",
+                                "tool_name": "cron_create",
+                                "content": "created",
+                                "session_id": "claude-repair-session",
+                            },
+                        ],
+                    },
+                ]
+
+                agent._flush_messages_to_session_db(repaired_same_length, conversation_history=before_repair[:2])
+                agent._flush_messages_to_session_db(repaired_same_length, conversation_history=before_repair[:2])
+
+                rows = db.get_messages(agent.session_id)
+                assert [row["role"] for row in rows] == [
+                    "user",
+                    "assistant",
+                    "user",
+                    "assistant",
+                    "tool",
+                    "assistant",
+                ]
+                assert rows[-1]["content"] == "Cron jobs are set."
+                assert rows[-2]["content"] == "created"
+            finally:
+                db.close()
 
     def test_flush_reset_after_compression(self):
         """After compression creates a new session, flush index resets."""

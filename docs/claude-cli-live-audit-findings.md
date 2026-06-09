@@ -781,6 +781,46 @@ Open findings to fix or decide:
      `HERMES_IMAGE_DIRECT_03 OK`. Claude JSONL contained a user message with
      `["text", "image"]` parts and an `image/png` base64 source. No
      `vision_analyze` call or "can't open image" fallback appeared.
+
+## 2026-06-09 Gateway Transcript Persistence Audit
+
+1. Symptom:
+   - A Telegram turn streamed and delivered a valid final answer, but the next
+     turn behaved as if that answer had not happened.
+   - The follow-up also started fresh with `fresh_reason=no_new_messages`
+     instead of a normal one-message resume, and some assistant text looked like
+     stale tool/CLI guidance.
+
+2. Root cause:
+   - Hermes can repair or shrink the in-memory message list after the current
+     user row has already been flushed to `state.db`.
+   - `_flush_messages_to_session_db()` still trusted the old
+     `_last_flushed_db_idx` / `conversation_history` length. When the repaired
+     list ended at the same or shorter length, the final assistant row and
+     Claude-CLI shadow tool rows were skipped.
+   - Gateway correctly used `skip_db=True` to avoid duplicate writes because
+     the agent owns SQLite persistence, so there was no fallback write for the
+     delivered final.
+
+3. Fix:
+   - The agent now stores a fingerprint for the last flushed tail row.
+   - If the flush cursor is beyond the current list, or the stored tail no
+     longer matches the same index after message repair, the agent recovers by
+     diffing normalized message fingerprints against current `state.db` rows.
+   - Claude-CLI internal MCP tool events are still persisted through their
+     stable `claude-cli:*` platform IDs, so recovery does not duplicate shadow
+     tool audit rows.
+
+4. Validation:
+   - Added regression coverage for stale `conversation_history` recovery and
+     same-length tail replacement after message repair.
+   - Focused validation passed for session dedup, compression persistence,
+     Gateway duplicate-write guards, 413 compression, provider parity, and
+     context-summary continuity.
+   - Follow-up audit found Claude Code `ToolSearch` discovery result rows being
+     shadow-persisted without Hermes tool names. Those are now filtered from
+     Claude-CLI internal tool events while real `mcp__hermes__*` tool calls and
+     results remain shadow-persisted.
      Telegram-shaped smokes `HERMES_IMAGE_BRIDGE_TOOL_04/05` also passed:
      structured JSONL tool calls were `ToolSearch` plus
      `mcp__hermes__terminal`, `write_file`, `read_file`, and `search_files`;

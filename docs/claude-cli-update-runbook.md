@@ -41,7 +41,23 @@ the detailed chronology below, but do not duplicate it here.
 - Claude CLI internal Hermes MCP tool calls/results are shadow-persisted into
   `state.db` as observed `claude-cli:*` rows for audit/session_search, but are
   not replayed into the next Claude CLI prompt because Claude CLI owns the
-  resume transcript.
+  resume transcript. Claude Code's native `ToolSearch` discovery calls are not
+  Hermes tool execution and should not be shadow-persisted as session tool
+  rows; only resolved `mcp__hermes__*` tool calls/results belong in this audit
+  trail.
+- Agent SQLite flush state must tolerate Hermes rewriting/repairing the
+  in-memory message list before final persistence. If the flush cursor or tail
+  fingerprint no longer matches the current list, recover by diffing against
+  existing `state.db` rows instead of trusting stale indexes; otherwise streamed
+  Telegram finals can be delivered but missing from the next turn's persisted
+  history.
+- Concrete 2026-06-09 incident: a Telegram final was streamed/delivered, but
+  Hermes' `state.db` missed the assistant final and Claude-CLI shadow tool rows
+  because message repair changed the list after the current user row had already
+  advanced `_last_flushed_db_idx`. The next turn then resumed from incomplete
+  persisted history and looked forgetful. Fix was tail-fingerprint validation
+  plus DB-diff recovery; Gateway `skip_db=True` stays intact to avoid duplicate
+  transcript writes.
 - Legacy visible Hermes/XML or copied Claude-CLI tool markup such as
   `<invoke name="hermes:bash">...</invoke>`,
   `<invoke name="terminal">...</invoke>`,

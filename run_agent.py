@@ -1838,6 +1838,80 @@ class AIAgent:
                         exc_info=True,
                     )
 
+    def _session_db_payload_for_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+        role = msg.get("role", "unknown")
+        content = msg.get("content")
+        # Persist multimodal tool results as their text summary only —
+        # base64 images would bloat the session DB and aren't useful
+        # for cross-session replay.
+        if _is_multimodal_tool_result(content):
+            content = _multimodal_text_summary(content)
+        elif isinstance(content, list):
+            # List of OpenAI-style content parts: strip images, keep text.
+            _txt = []
+            for p in content:
+                if isinstance(p, dict) and p.get("type") == "text":
+                    _txt.append(str(p.get("text", "")))
+                elif isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"}:
+                    _txt.append("[screenshot]")
+            content = "\n".join(_txt) if _txt else None
+        tool_calls_data = None
+        if hasattr(msg, "tool_calls") and isinstance(msg.tool_calls, list) and msg.tool_calls:
+            tool_calls_data = [
+                {"name": tc.function.name, "arguments": tc.function.arguments}
+                for tc in msg.tool_calls
+            ]
+        elif isinstance(msg.get("tool_calls"), list):
+            tool_calls_data = msg["tool_calls"]
+        return {
+            "role": role,
+            "content": content,
+            "tool_name": msg.get("tool_name"),
+            "tool_calls": tool_calls_data,
+            "tool_call_id": msg.get("tool_call_id"),
+            "finish_reason": msg.get("finish_reason"),
+            "reasoning": msg.get("reasoning") if role == "assistant" else None,
+            "reasoning_content": msg.get("reasoning_content") if role == "assistant" else None,
+            "reasoning_details": msg.get("reasoning_details") if role == "assistant" else None,
+            "codex_reasoning_items": msg.get("codex_reasoning_items") if role == "assistant" else None,
+            "codex_message_items": msg.get("codex_message_items") if role == "assistant" else None,
+            "timestamp": msg.get("timestamp"),
+            "observed": bool(msg.get("observed")),
+        }
+
+    def _session_db_message_fingerprint(self, msg: Dict[str, Any]) -> str:
+        payload = self._session_db_payload_for_message(msg)
+        return self._session_db_payload_fingerprint(payload)
+
+    def _session_db_payload_fingerprint(self, payload: Dict[str, Any]) -> str:
+        stable = {
+            "role": payload.get("role"),
+            "content": payload.get("content"),
+            "tool_name": payload.get("tool_name"),
+            "tool_calls": payload.get("tool_calls"),
+            "tool_call_id": payload.get("tool_call_id"),
+            "finish_reason": payload.get("finish_reason"),
+            "observed": bool(payload.get("observed")),
+        }
+        return json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str)
+
+    def _session_db_existing_message_fingerprint_counts(self) -> Dict[str, int]:
+        get_messages = getattr(self._session_db, "get_messages", None)
+        if not callable(get_messages):
+            return {}
+        try:
+            rows = get_messages(self.session_id)
+        except Exception as exc:
+            logger.debug("Session DB recovery diff could not load messages: %s", exc)
+            return {}
+        counts: Dict[str, int] = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            fingerprint = self._session_db_message_fingerprint(row)
+            counts[fingerprint] = counts.get(fingerprint, 0) + 1
+        return counts
+
     def _flush_messages_to_session_db(self, messages: List[Dict], conversation_history: List[Dict] = None):
         """Persist any un-flushed messages to the SQLite session store.
 
@@ -1918,6 +1992,19 @@ class AIAgent:
                 id(item) for item in (conversation_history or [])
                 if isinstance(item, dict)
             }
+            last_idx = int(getattr(self, "_last_flushed_db_idx", 0) or 0)
+            existing_counts = None
+            if last_idx > len(messages):
+                existing_counts = self._session_db_existing_message_fingerprint_counts()
+            elif last_idx > 0 and last_idx <= len(messages):
+                previous_tail = getattr(self, "_last_flushed_db_tail_fingerprint", None)
+                if previous_tail:
+                    try:
+                        current_tail = self._session_db_message_fingerprint(messages[last_idx - 1])
+                        if current_tail != previous_tail:
+                            existing_counts = self._session_db_existing_message_fingerprint_counts()
+                    except Exception as exc:
+                        logger.debug("Session DB flush tail fingerprint check failed: %s", exc)
 
             for _msg_idx, msg in enumerate(messages):
                 if not isinstance(msg, dict):
@@ -1941,58 +2028,42 @@ class AIAgent:
                 if id(msg) in history_ids or id(msg) in seed_ids:
                     msg[_DB_PERSISTED_MARKER] = True
                     continue
-                role = msg.get("role", "unknown")
-                if role == "assistant" and msg.get("_claude_cli_internal_tool_events"):
+                if msg.get("role") == "assistant" and msg.get("_claude_cli_internal_tool_events"):
                     self._flush_claude_cli_internal_tool_events_to_session_db(
                         msg.get("_claude_cli_internal_tool_events")
                     )
-                content = msg.get("content")
-                _row_timestamp = msg.get("timestamp")
+                payload = self._session_db_payload_for_message(msg)
                 # Apply the persist override to THIS row's written values only
                 # (never to the live dict). Match the original guard: text-only
                 # content is replaced; multimodal (list) content is left intact
                 # so image/audio blocks aren't clobbered by the text override.
                 if _ov_idx == _msg_idx and msg.get("role") == "user":
-                    if _ov_content is not None and not isinstance(content, list):
-                        content = _ov_content
+                    if _ov_content is not None and not isinstance(msg.get("content"), list):
+                        payload["content"] = _ov_content
                     if _ov_timestamp is not None:
-                        _row_timestamp = _ov_timestamp
-                # Persist multimodal tool results as their text summary only —
-                # base64 images would bloat the session DB and aren't useful
-                # for cross-session replay.
-                if _is_multimodal_tool_result(content):
-                    content = _multimodal_text_summary(content)
-                elif isinstance(content, list):
-                    # List of OpenAI-style content parts: strip images, keep text.
-                    _txt = []
-                    for p in content:
-                        if isinstance(p, dict) and p.get("type") == "text":
-                            _txt.append(str(p.get("text", "")))
-                        elif isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"}:
-                            _txt.append("[screenshot]")
-                    content = "\n".join(_txt) if _txt else None
-                tool_calls_data = None
-                if hasattr(msg, "tool_calls") and isinstance(msg.tool_calls, list) and msg.tool_calls:
-                    tool_calls_data = [
-                        {"name": tc.function.name, "arguments": tc.function.arguments}
-                        for tc in msg.tool_calls
-                    ]
-                elif isinstance(msg.get("tool_calls"), list):
-                    tool_calls_data = msg["tool_calls"]
+                        payload["timestamp"] = _ov_timestamp
+                if existing_counts is not None:
+                    fingerprint = self._session_db_payload_fingerprint(payload)
+                    remaining = existing_counts.get(fingerprint, 0)
+                    if remaining > 0:
+                        existing_counts[fingerprint] = remaining - 1
+                        msg[_DB_PERSISTED_MARKER] = True
+                        continue
                 self._session_db.append_message(
                     session_id=self.session_id,
-                    role=role,
-                    content=content,
-                    tool_name=msg.get("tool_name"),
-                    tool_calls=tool_calls_data,
-                    tool_call_id=msg.get("tool_call_id"),
-                    finish_reason=msg.get("finish_reason"),
-                    reasoning=msg.get("reasoning") if role == "assistant" else None,
-                    reasoning_content=msg.get("reasoning_content") if role == "assistant" else None,
-                    reasoning_details=msg.get("reasoning_details") if role == "assistant" else None,
-                    codex_reasoning_items=msg.get("codex_reasoning_items") if role == "assistant" else None,
-                    codex_message_items=msg.get("codex_message_items") if role == "assistant" else None,
-                    timestamp=_row_timestamp,
+                    role=payload["role"],
+                    content=payload["content"],
+                    tool_name=payload["tool_name"],
+                    tool_calls=payload["tool_calls"],
+                    tool_call_id=payload["tool_call_id"],
+                    finish_reason=payload["finish_reason"],
+                    reasoning=payload["reasoning"],
+                    reasoning_content=payload["reasoning_content"],
+                    reasoning_details=payload["reasoning_details"],
+                    codex_reasoning_items=payload["codex_reasoning_items"],
+                    codex_message_items=payload["codex_message_items"],
+                    timestamp=payload["timestamp"],
+                    observed=payload["observed"],
                 )
                 msg[_DB_PERSISTED_MARKER] = True
             # The intrinsic markers are now the sole source of truth. Reset the
@@ -2000,6 +2071,11 @@ class AIAgent:
             # allocated next turn at a recycled address.
             self._flushed_db_message_ids = set()
             self._last_flushed_db_idx = len(messages)
+            self._last_flushed_db_tail_fingerprint = (
+                self._session_db_message_fingerprint(messages[-1])
+                if messages
+                else None
+            )
         except Exception as e:
             logger.warning("Session DB append_message failed: %s", e)
 
