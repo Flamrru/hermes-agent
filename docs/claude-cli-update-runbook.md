@@ -1498,12 +1498,12 @@ git diff --check: passed
 Applied to the real private checkout:
 
 ```text
-Real branch HEAD: bd8d0609aa48562e974203da57c03f9e4d6df48b
 Pushed to private/codex/claude-cli-provider: yes, force-with-lease
 Pushed to origin: no
-Local Desktop bundle built: apps/desktop/release/mac-arm64/Hermes.app
-Local Desktop install-stamp commit: bd8d0609aa48562e974203da57c03f9e4d6df48b
-Local Desktop install-stamp dirty: false
+Local Desktop bundle built after code validation: apps/desktop/release/mac-arm64/Hermes.app
+Before MacBook deploy, rebuild the bundle from the final private HEAD and verify
+its install-stamp matches that HEAD exactly. Rollout documentation commits after
+the build intentionally make the existing local bundle stamp older than HEAD.
 Mac Mini dashboard /api/status before restart: gateway_running=true, gateway_pid=87451
 ```
 
@@ -1531,4 +1531,4 @@ Current blocker: SSH alias `macbook` timed out on 2026-06-10 while checking the
 installed MacBook app stamp (`ssh: connect to host 100.64.172.55 port 22:
 Operation timed out`). Do not mark the MacBook Desktop deploy complete until
 the machine is reachable and `/Applications/Hermes.app/Contents/Resources/install-stamp.json`
-matches `bd8d0609aa48562e974203da57c03f9e4d6df48b`.
+matches the final private branch HEAD being deployed.
