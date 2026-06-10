@@ -109,6 +109,8 @@ export function useGatewayBoot({
     let reconnecting = false
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let reconnectAttempt = 0
+    const reconnectRecoveryThreshold = 6
+    const reconnectRecoveryMessage = 'Lost connection to the Hermes gateway and could not reconnect.'
     // Surface "sign in again" once per disconnect episode, not on every backoff
     // tick — a stale OAuth ticket fails every attempt and would otherwise stack
     // identical error toasts (and their haptics). Reset on the next clean open.
@@ -196,6 +198,10 @@ export function useGatewayBoot({
     function scheduleReconnect() {
       if (cancelled || reconnecting || reconnectTimer !== null || gatewayOpen() || $gatewaySwitching.get()) {
         return
+      }
+
+      if (bootCompleted && reconnectAttempt >= reconnectRecoveryThreshold && !$desktopBoot.get().error) {
+        failDesktopBoot(reconnectRecoveryMessage)
       }
 
       // 1s, 2s, 4s … capped at 15s.

@@ -646,7 +646,12 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
             <SelectContent>
               {providerOptions.map(provider => (
                 <SelectItem key={provider.slug || 'none'} value={provider.slug || 'none'}>
-                  {provider.name}
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span className="truncate">{provider.name}</span>
+                    {!isProviderReady(provider) && (
+                      <span className="shrink-0 text-[0.68rem] text-muted-foreground">set up</span>
+                    )}
+                  </span>
                 </SelectItem>
               ))}
             </SelectContent>
@@ -828,7 +833,12 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                         <SelectContent>
                           {providerOptions.map(provider => (
                             <SelectItem key={provider.slug || 'none'} value={provider.slug || 'none'}>
-                              {provider.name}
+                              <span className="flex min-w-0 items-center gap-2">
+                                <span className="truncate">{provider.name}</span>
+                                {!isProviderReady(provider) && (
+                                  <span className="shrink-0 text-[0.68rem] text-muted-foreground">set up</span>
+                                )}
+                              </span>
                             </SelectItem>
                           ))}
                         </SelectContent>

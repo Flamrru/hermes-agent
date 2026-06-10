@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-09, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-10, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -174,6 +174,13 @@ the detailed chronology below, but do not duplicate it here.
     `terminal.cwd` plus Hermes media/cache roots. A MacBook error such as
     `File preview failed: file does not exist` for a Mac Mini file means the
     Desktop app/backend contract is stale or this bridge regressed.
+  - Desktop UI tests must not run Electron/Node `.cjs` tests through Vitest.
+    Use `npm --workspace apps/desktop run test:ui` for renderer/UI tests
+    (`vitest ... --dir src`) and `node --test apps/desktop/electron/*.test.cjs
+    apps/desktop/scripts/*.test.cjs` for Electron/build-script tests. If
+    `vitest run` over the whole Desktop package reports `No test suite found`
+    for `.cjs` files while all assertions pass, this is test-runner skew, not
+    a renderer regression.
 - Open context/compaction parity gap found and patched on 2026-06-04:
   - Claude Code CLI auto-compacted two routed live sessions before Hermes
     compressed them. The CLI injected `isCompactSummary: true` /
@@ -1388,3 +1395,115 @@ found on `main` because another session had checked out and fast-forwarded it.
 `codex/claude-cli-provider`; the private old tip remains backed up at the anchor
 above. Push target was `private` only, with `force-with-lease`; nothing was
 pushed to `origin`.
+
+## 2026-06-10 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`a72bb0375` in scratch worktree
+`/private/tmp/hermes-update-preview-20260610`. The old private/local tip before
+this update was `219dba4a6`; preserve it as a rollback anchor:
+
+```text
+backup/claude-cli-provider-before-update-20260610-142837
+```
+
+Scratch branch before applying to the real checkout:
+
+```text
+codex/claude-cli-provider-rebase-preview-20260610
+origin/main...HEAD = 54 ahead, 0 behind
+```
+
+Conflicts resolved:
+
+- `apps/desktop/src/app/chat/hooks/use-composer-actions.ts` and
+  `apps/desktop/src/app/types.ts`: kept upstream's current file attach/image
+  type exports and preserved the private byte-upload helpers used by the
+  remote MacBook image bridge.
+- `apps/desktop/src/app/session/hooks/use-prompt-actions.ts`: ported the
+  private stale-image retry into upstream's newer `uploadComposerAttachment`
+  path. Remote image submit prefers upstream `image.attach_bytes`; non-remote
+  stale `image.attach` failures still recover by uploading preview/data URL
+  bytes through `image.upload`.
+- `tests/test_tui_gateway_server.py`: kept upstream file attach coverage and
+  the private image upload regression coverage.
+- `apps/desktop/src/app/chat/right-rail/preview-file.tsx`: preserved pasted or
+  dropped image `dataUrl` previews first, falling back to gateway media reads
+  for remote files.
+- `gateway/run.py` and `tests/gateway/test_run_progress_topics.py`: resolved
+  terminal progress rendering to compact single-line previews for normal
+  Telegram/Gateway progress, with full fenced command blocks only for verbose
+  progress. This keeps progress token/UX cost bounded.
+
+Post-rebase fixes found by validation:
+
+- `apps/desktop/src/app/session/hooks/use-prompt-actions.ts`: cleared stale
+  `interrupted` flags on rewrite/drop/error submit-internal paths so a previous
+  idle interrupt cannot poison the next real prompt into immediate
+  `interrupted_by_user`.
+- `agent/anthropic_adapter.py`: refined Claude credential priority so a live
+  Keychain token wins, explicit temp-home JSON credentials win over stale
+  Keychain in tests/custom homes, and stale Keychain can still be returned for
+  refresh when no explicit file exists.
+- `agent/codex_runtime.py`: included `context_total_tokens` in usage so the
+  context compressor sees reported total/reasoning pressure.
+- `run_agent.py`: DB-diff recovery now skips old/repaired user fragments only
+  when the session already has persisted rows; compressed summary user rows in
+  a new empty session are kept.
+- `apps/desktop/src/app/gateway/hooks/use-gateway-boot.ts`: restored the
+  prolonged remote-reconnect escape hatch. After enough failed post-boot
+  reconnect attempts, Desktop raises a recoverable boot error instead of
+  leaving the user stuck behind the connecting overlay forever; a successful
+  reconnect still clears it.
+- `apps/desktop/src/app/settings/model-settings.tsx`: unconfigured providers
+  in the full provider universe show a small `set up` hint in provider menus,
+  matching the current inline API-key/OAuth setup flow.
+- Desktop test hygiene: `apps/desktop/package.json` now scopes `test:ui` to
+  `--dir src`; Electron/build-script `.cjs` tests are Node tests and should be
+  run with `node --test`, not through Vitest.
+
+Post-rebase invariants checked:
+
+- Claude CLI main/runtime files still route through the provider adapter.
+  Tool-enabled calls still use `--tools ToolSearch`, `--strict-mcp-config`,
+  and `--allowedTools mcp__hermes__*`; tool-less auxiliary calls still pass
+  `--tools ""`.
+- Runtime contract still includes the private MCP/ToolSearch/Opus-1M contract:
+  `system-prompt-v7-mcp-toolsearch-opus-1m`.
+- Claude CLI replay hygiene still skips observed assistant/tool rows and
+  strips legacy visible `<invoke>`/tool artifacts.
+- Desktop remote image paths still avoid unreadable MacBook-local paths and
+  preserve byte-upload/stale-path recovery.
+- Gateway progress remains compact by default so terminal previews do not
+  bloat Telegram turns.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+
+Validation run:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+Python Claude CLI / Gateway / title / context focus matrix: 533 passed
+Python conflict-area matrix: 640 passed
+Python tests/agent tests/run_agent: 5772 passed, 4 skipped, 1 warning
+Desktop type-check: passed
+Desktop focused Vitest before full sweep: 46 passed, then 38 passed
+Desktop failing-group regression sweep after fixes: 53 passed
+Desktop UI script (`npm --workspace apps/desktop run test:ui`): 78 files passed, 543 tests passed
+Electron/build-script Node tests (`node --test electron/*.test.cjs scripts/*.test.cjs`): 133 passed
+Conflict marker grep: passed
+git diff --check: passed
+```
+
+Still required before declaring the update live:
+
+```text
+1. Apply the tested scratch HEAD to the real private branch checkout.
+2. Run final real-checkout smoke tests.
+3. Push only to `private` with force-with-lease.
+4. Build and deploy the MacBook `/Applications/Hermes.app` bundle from the
+   exact pushed private HEAD, after ensuring the Mac Mini dashboard/backend is
+   on the matching checkout.
+5. Restart Gateway/dashboard only with explicit operator approval, then run
+   live Telegram image/tool/resume checks.
+```
