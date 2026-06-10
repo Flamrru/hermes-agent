@@ -1495,15 +1495,40 @@ Conflict marker grep: passed
 git diff --check: passed
 ```
 
+Applied to the real private checkout:
+
+```text
+Real branch HEAD: bd8d0609aa48562e974203da57c03f9e4d6df48b
+Pushed to private/codex/claude-cli-provider: yes, force-with-lease
+Pushed to origin: no
+Local Desktop bundle built: apps/desktop/release/mac-arm64/Hermes.app
+Local Desktop install-stamp commit: bd8d0609aa48562e974203da57c03f9e4d6df48b
+Local Desktop install-stamp dirty: false
+Mac Mini dashboard /api/status before restart: gateway_running=true, gateway_pid=87451
+```
+
+Final real-checkout validation after applying scratch:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+Python focused real-checkout smoke: 720 passed
+Desktop type-check: passed
+Desktop UI script: 78 files passed, 543 tests passed
+Electron/build-script Node tests: 133 passed
+```
+
 Still required before declaring the update live:
 
 ```text
-1. Apply the tested scratch HEAD to the real private branch checkout.
-2. Run final real-checkout smoke tests.
-3. Push only to `private` with force-with-lease.
-4. Build and deploy the MacBook `/Applications/Hermes.app` bundle from the
-   exact pushed private HEAD, after ensuring the Mac Mini dashboard/backend is
-   on the matching checkout.
-5. Restart Gateway/dashboard only with explicit operator approval, then run
-   live Telegram image/tool/resume checks.
+1. Restart Gateway/dashboard only with explicit operator approval so the
+   running backend uses the new checkout.
+2. Deploy the built MacBook `/Applications/Hermes.app` bundle from this exact
+   HEAD after the matching backend is live.
+3. Run live Telegram image/tool/resume checks.
 ```
+
+Current blocker: SSH alias `macbook` timed out on 2026-06-10 while checking the
+installed MacBook app stamp (`ssh: connect to host 100.64.172.55 port 22:
+Operation timed out`). Do not mark the MacBook Desktop deploy complete until
+the machine is reachable and `/Applications/Hermes.app/Contents/Resources/install-stamp.json`
+matches `bd8d0609aa48562e974203da57c03f9e4d6df48b`.
