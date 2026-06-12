@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-10, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-12, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -169,11 +169,15 @@ the detailed chronology below, but do not duplicate it here.
     `cron` and `tool` so scheduled runs do not bury older chats. Cron history
     remains in `state.db` for audit/search.
   - Remote Desktop file previews must read gateway-local workspace files over
-    authenticated REST, not Electron-local MacBook paths. Text/HTML previews
-    use `/api/file-preview` and images use `/api/media`; both are confined to
-    `terminal.cwd` plus Hermes media/cache roots. A MacBook error such as
-    `File preview failed: file does not exist` for a Mac Mini file means the
-    Desktop app/backend contract is stale or this bridge regressed.
+    authenticated REST, not Electron-local MacBook paths. Current upstream
+    Desktop surfaces should use the `/api/fs/*` bridge (`/api/fs/read-text`,
+    `/api/fs/read-data-url`, `/api/fs/list`, `/api/fs/git-root`,
+    `/api/fs/default-cwd`) through `desktop-fs`; the private
+    `/api/file-preview` endpoint stays only as a compatibility wrapper for
+    older/private callers. Reads remain confined to `terminal.cwd` plus Hermes
+    media/cache roots. A MacBook error such as `File preview failed: file does
+    not exist` for a Mac Mini file means the Desktop app/backend contract is
+    stale or this bridge regressed.
   - Desktop UI tests must not run Electron/Node `.cjs` tests through Vitest.
     Use `npm --workspace apps/desktop run test:ui` for renderer/UI tests
     (`vitest ... --dir src`) and `node --test apps/desktop/electron/*.test.cjs
@@ -576,6 +580,16 @@ venv/bin/python -m pytest -n0 \
 Known note: Kanban fake-PID tests must mock PID liveness. Do not let unit tests
 probe arbitrary live-system PIDs through `os.kill(pid, 0)`, because
 `tests/conftest.py` intentionally blocks that.
+
+Desktop validation:
+
+```bash
+npm --workspace apps/desktop run typecheck
+npm --workspace apps/desktop run test:ui
+node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs
+```
+
+Do not use `type-check`; the current Desktop package script is `typecheck`.
 
 ## Live Smoke Test
 
@@ -1532,3 +1546,94 @@ installed MacBook app stamp (`ssh: connect to host 100.64.172.55 port 22:
 Operation timed out`). Do not mark the MacBook Desktop deploy complete until
 the machine is reachable and `/Applications/Hermes.app/Contents/Resources/install-stamp.json`
 matches the final private branch HEAD being deployed.
+
+## 2026-06-12 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`4474873d2` (`feat(cli): persist resolved approval/clarify prompts in
+scrollback (#44702)`) in scratch worktree
+`/private/tmp/hermes-update-preview-20260612-102452`.
+
+Safety anchor:
+
+```text
+backup/claude-cli-provider-before-update-20260612-102445
+old private/local tip: a5e3e134fb7e7bcc6a662458b980bcd0022446bc
+```
+
+Scratch branch before applying to the real checkout:
+
+```text
+codex/claude-cli-provider-rebase-preview-20260612-102452
+origin/main...HEAD = 57 ahead, 0 behind
+```
+
+Conflicts resolved:
+
+- `apps/desktop/src/app/chat/right-rail/preview-file.tsx`: kept upstream's
+  current `desktop-fs` remote file bridge as the primary path. The older
+  private `/api/file-preview` route is now compatibility only, while pasted or
+  dropped image `dataUrl` previews remain preserved.
+- `hermes_cli/web_server.py`: kept upstream's broader `/api/fs/*` dashboard
+  APIs and re-applied the private workspace-root/media-root restrictions plus
+  `/api/file-preview` compatibility wrapper for older/private Desktop callers.
+- `gateway/run.py`: kept compact one-line terminal progress for normal
+  `all/new` Gateway/Telegram modes. Full fenced terminal command bodies remain
+  reserved for `verbose` mode so tool-heavy Claude-CLI turns do not create
+  large permanent Telegram bubbles.
+
+Post-rebase fixes found by validation:
+
+- `apps/desktop/src/app/right-sidebar/files/ipc.ts`: normalized Windows-style
+  paths before calling `desktopGitRoot()`, so gitignore filtering uses the same
+  POSIX-style path representation for cache keys, root lookup, and
+  `.gitignore` reads.
+- `tests/gateway/test_run_progress_topics.py`: updated the old code-block
+  terminal-progress expectation to match the current runbook invariant:
+  `all/new` progress is compact; verbose is the opt-in full-command mode.
+- `docs/claude-cli-update-runbook.md`: recorded the upstream `/api/fs/*`
+  Desktop bridge as the preferred path and kept `/api/file-preview` documented
+  as compatibility-only. The current Desktop type-check command is
+  `npm --workspace apps/desktop run typecheck`.
+
+Post-rebase invariants checked:
+
+- Claude CLI runtime files still route main turns through the provider adapter.
+  Tool-enabled calls keep `--tools ToolSearch`, `--strict-mcp-config`, and
+  `--allowedTools mcp__hermes__*`; tool-less auxiliary calls still avoid the
+  MCP bridge.
+- Runtime contract still includes the private MCP/ToolSearch/Opus-1M contract:
+  `system-prompt-v7-mcp-toolsearch-opus-1m`.
+- Claude CLI replay hygiene still skips observed assistant/tool rows and
+  strips legacy visible `<invoke>`/tool artifacts.
+- Desktop remote image/file paths still avoid unreadable MacBook-local paths.
+- Gateway progress remains compact by default.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+
+Validation run in scratch:
+
+```text
+py_compile touched runtime/gateway/tool files: passed
+Python Claude CLI runtime/tool-proxy/aux/title/usage focus: 325 passed, 1 warning
+Python Gateway progress/group/title/smoke focus: 88 passed
+Python Web/TUI file-preview/fs bridge focus: 279 passed, 1 warning
+Python Run-Agent/provider/background/memory/dedup focus: 519 passed, 1 warning
+Python compression/state/Kanban focus: 433 passed, 1 skipped
+Combined CLI/Gateway/TUI regression sweep: 686 passed
+Desktop typecheck: passed
+Desktop UI script (`npm --workspace apps/desktop run test:ui`): 82 files passed, 588 tests passed
+Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs`): 179 passed, 1 skipped
+```
+
+Still required before declaring the update live:
+
+```text
+1. Apply the validated scratch HEAD to the real private checkout.
+2. Push only to private with force-with-lease; never push to origin.
+3. Restart Gateway/dashboard from the matching checkout.
+4. Run live Telegram fresh/resume/tool/browser/image checks and inspect
+   Claude-CLI logs for resume/delta/cache shape.
+5. Build and deploy the MacBook Desktop app from the final private HEAD, then
+   verify the deployed install-stamp matches that HEAD.
+```

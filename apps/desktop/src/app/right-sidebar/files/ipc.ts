@@ -65,11 +65,12 @@ function ancestorDirs(root: string, dir: string) {
 }
 
 async function gitRootFor(start: string) {
-  const key = `${desktopFsCacheKey()}:${clean(start)}`
+  const normalizedStart = clean(start)
+  const key = `${desktopFsCacheKey()}:${normalizedStart}`
   let cached = gitRootCache.get(key)
 
   if (!cached) {
-    cached = desktopGitRoot(clean(start))
+    cached = desktopGitRoot(normalizedStart)
     gitRootCache.set(key, cached)
   }
 

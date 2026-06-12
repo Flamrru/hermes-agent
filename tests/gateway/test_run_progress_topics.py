@@ -1692,7 +1692,7 @@ async def test_terminal_progress_no_bash_block_in_verbose_mode(monkeypatch, tmp_
 
 class MultiTerminalCommandAgent:
     """Emits several consecutive terminal tool.started events, then a
-    different tool, then terminal again — to exercise header collapsing."""
+    different tool, then terminal again — to exercise compact all-mode previews."""
 
     def __init__(self, **kwargs):
         self.tool_progress_callback = kwargs.get("tool_progress_callback")
@@ -1710,10 +1710,12 @@ class MultiTerminalCommandAgent:
 
 
 @pytest.mark.asyncio
-async def test_consecutive_terminal_progress_collapses_headers(monkeypatch, tmp_path):
-    """Back-to-back terminal calls render ONE "terminal" header followed by
-    adjacent code blocks; a different tool in between resets the header so the
-    next terminal call gets a fresh one."""
+async def test_consecutive_terminal_progress_stays_compact_in_all_mode(monkeypatch, tmp_path):
+    """All-mode terminal progress must stay as compact one-line previews.
+
+    Full terminal bodies are reserved for verbose mode; otherwise Claude-CLI
+    tool-heavy turns can create large, permanent Telegram progress bubbles.
+    """
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
 
     fake_dotenv = types.ModuleType("dotenv")
@@ -1752,7 +1754,7 @@ async def test_consecutive_terminal_progress_collapses_headers(monkeypatch, tmp_
         call["content"] for call in adapter.edits
     ]
     final = max(contents, key=len) if contents else ""
-    # All four commands present as code blocks.
+    # All four commands are visible as bounded one-line previews.
     for cmd in ("echo one", "echo two", "echo three", "echo four"):
         assert cmd in final
     # Exactly TWO terminal headers: one for the first run of three calls,
