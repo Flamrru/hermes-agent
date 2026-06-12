@@ -1680,3 +1680,76 @@ MacBook Desktop deployment:
   the final private HEAD so the deployed install stamp equals the final branch
   HEAD including this record.
 ```
+
+## 2026-06-12 Follow-Up Upstream Update
+
+After the 2026-06-12 rollout, Desktop correctly reported another upstream
+update because `origin/main` advanced by four commits:
+
+```text
+88dbf9510 fix(dashboard): profile-scope Channels endpoints and seed per-profile .env (#44792)
+e20e0bd74 feat(Yuanbao): support wechat forward msg (#43508)
+0fd34e8c5 fix(teams): cache document/video/audio attachments and classify as DOCUMENT (#44778)
+7ba5df0d5 feat(billing): /credits command -- balance + portal top-up handoff (#44776)
+```
+
+Safety anchor:
+
+```text
+backup/claude-cli-provider-before-update-20260612-113149
+old private/local tip: c67096c461ea9c6915af5cc62f6bf9528d5aabb5
+```
+
+Scratch branch:
+
+```text
+codex/claude-cli-provider-rebase-preview-20260612-113158
+rebased onto origin/main at 88dbf9510
+origin/main...HEAD = 61 ahead, 0 behind
+```
+
+Rebase result:
+
+- No merge conflicts.
+- The upstream changes touched billing/credits, Teams attachments, Yuanbao,
+  and Dashboard profile-scoped Channels endpoints.
+- No redundant private Claude-CLI patch was removed in this update; upstream
+  did not add a native Claude Code CLI provider or equivalent cache/session
+  route.
+
+Post-rebase invariants checked:
+
+- Claude CLI runtime contract remains
+  `system-prompt-v7-mcp-toolsearch-opus-1m`.
+- Tool-enabled main turns still use `--tools ToolSearch`,
+  `--strict-mcp-config`, and `--allowedTools mcp__hermes__*`.
+- Tool-less auxiliary calls still avoid the MCP bridge.
+- Visible-tool-simulation guard still allows plain final listings of used
+  `mcp__hermes__...` tools while blocking structured-looking fake tool text.
+- Conflict marker check found no `<<<<<<<` / `>>>>>>>` markers.
+- `git diff --check` passed.
+
+Validation run in scratch:
+
+```text
+py_compile touched runtime/gateway/upstream files: passed
+Python Claude CLI/Gateway focus: 440 passed
+Python new-upstream focus (profiles, Channels, Teams, Yuanbao, credits): 469 passed
+Python context/background/Kanban/Cron focus: 711 passed, 1 skipped, 1 warning
+Desktop typecheck: passed
+Desktop UI script (`npm --workspace apps/desktop run test:ui`): 82 files passed, 588 tests passed
+Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs`): 179 passed, 1 skipped
+Post-guard single regression (`test_runtime_allows_final_text_listing_used_mcp_tools`): passed
+```
+
+Still required before declaring this follow-up update live:
+
+```text
+1. Apply the validated scratch HEAD to the real private checkout.
+2. Push only to private with force-with-lease; never push to origin.
+3. Restart Gateway/dashboard from the matching checkout.
+4. Run Telegram-shaped tool/resume/browser/vision smoke tests and inspect
+   Claude-CLI logs for resume/delta/cache shape.
+5. Build and deploy the MacBook Desktop app from the final private HEAD, then
+   verify the deployed install-stamp matches that HEAD.
+```
