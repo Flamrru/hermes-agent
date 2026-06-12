@@ -1665,7 +1665,18 @@ Observed cost caveat:
   tokens without cache reuse. This is native Hermes behavior rather than a
   rebase breakage, so it was documented but not changed during this update.
 
-Still required before declaring the update fully live:
-- Build and deploy the MacBook Desktop app from the final private HEAD, then
-  verify the deployed install-stamp matches that HEAD.
+MacBook Desktop deployment:
+- Desktop pack from the validated private HEAD succeeded with
+  `CSC_IDENTITY_AUTO_DISCOVERY=false npm --workspace apps/desktop run --silent pack`.
+  A normal signed pack first hit local Keychain `errSecInternalComponent`; this
+  is a signing environment issue, not a Desktop code failure.
+- The MacBook SSH alias `macbook` was reachable, the previous
+  `/Applications/Hermes.app` stamp was older, and the app was not running.
+- The freshly built bundle was copied to `/tmp/Hermes.app.new`, its
+  `install-stamp.json` was checked, `/Applications/Hermes.app` was backed up,
+  the new bundle was moved into place, quarantine attributes were cleared, and
+  the app was launched.
+- After committing this deployment record, rebuild and redeploy once more from
+  the final private HEAD so the deployed install stamp equals the final branch
+  HEAD including this record.
 ```
