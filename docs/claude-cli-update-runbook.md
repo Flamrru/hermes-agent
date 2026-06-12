@@ -1635,14 +1635,37 @@ Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs 
 Post-live-smoke Claude CLI guard regression (`tests/agent/test_claude_cli_runtime.py`): 64 passed, 1 warning
 ```
 
-Still required before declaring the update live:
+Real checkout rollout and live-smoke status:
 
 ```text
-1. Apply the validated scratch HEAD to the real private checkout.
-2. Push only to private with force-with-lease; never push to origin.
-3. Restart Gateway/dashboard from the matching checkout.
-4. Run live Telegram fresh/resume/tool/browser/image checks and inspect
-   Claude-CLI logs for resume/delta/cache shape.
-5. Build and deploy the MacBook Desktop app from the final private HEAD, then
-   verify the deployed install-stamp matches that HEAD.
+Real checkout was reset to validated scratch HEAD and pushed only to private.
+Gateway/dashboard were restarted from the matching checkout.
+
+Synthetic Telegram tool smoke on isolated DM target telegram:990104346:
+- Fresh tool turn OK; structured Hermes MCP tools executed.
+- Initial post-restart context changed only because the upstream tool schema
+  changed; the next follow-up had mode=resume, delta_messages=1,
+  context_changed=False, prefix_changed=False, cache=64595/67839 (95%).
+
+Synthetic Telegram browser/vision smoke on telegram:990104346:
+- browser_navigate -> browser_vision -> write_file -> read_file OK.
+- Main turn reused the Claude CLI session with mode=resume, delta_messages=1,
+  context_changed=False, prefix_changed=False.
+- Vision auxiliary call used task_id=auxiliary:vision, tools=0, cli_images=1,
+  prompt_chars=125, cache_write_tokens=3410.
+- Main response reported cache=163100/168541 (97%).
+- Resume follow-up after browser/vision had mode=resume, delta_messages=1,
+  context_changed=False, prefix_changed=False, cached_tokens=78033,
+  cache_write_tokens=3702.
+
+Observed cost caveat:
+- The Hermes-native background skill review fired after the browser/vision turn
+  because internal tool count crossed the configured interval. It completed
+  with no actions, but as a fresh auxiliary review it spent roughly 22k input
+  tokens without cache reuse. This is native Hermes behavior rather than a
+  rebase breakage, so it was documented but not changed during this update.
+
+Still required before declaring the update fully live:
+- Build and deploy the MacBook Desktop app from the final private HEAD, then
+  verify the deployed install-stamp matches that HEAD.
 ```
