@@ -510,6 +510,60 @@ def test_runtime_repeated_visible_tool_simulation_raises_and_does_not_save_bindi
     assert runtime._load_binding() == {}
 
 
+def test_runtime_allows_final_text_listing_used_mcp_tools(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+    final_text = (
+        "CLI_UPDATE_20260612_TOOL_SMOKE_01 OK\n\n"
+        "Verwendete Hermes MCP Tools:\n"
+        "- `mcp__hermes__terminal`\n"
+        "- `mcp__hermes__write_file`\n"
+        "- `mcp__hermes__read_file`\n"
+        "- `mcp__hermes__search_files`"
+    )
+
+    def fake_run(_cmd, **kwargs):
+        calls.append(_cmd)
+        stdout = "\n".join(
+            [
+                json.dumps({"type": "system", "session_id": "sess-mcp-list"}),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"content": [{"type": "text", "text": final_text}]},
+                    }
+                ),
+                json.dumps({"type": "result", "session_id": "sess-mcp-list", "result": final_text}),
+                "",
+            ]
+        )
+        callback = kwargs.get("stdout_line_callback")
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    streamed = []
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[{"role": "user", "content": "Use tools and list them"}],
+            tools=[
+                {"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "search_files", "parameters": {"type": "object"}}},
+            ],
+            stream_callback=streamed.append,
+        )
+
+    assert len(calls) == 1
+    assert response.choices[0].message.content == final_text
+    assert runtime._load_binding()["session_id"] == "sess-mcp-list"
+    assert streamed == [final_text]
+
+
 def test_runtime_does_not_execute_plain_shell_example_without_execution_intent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
 

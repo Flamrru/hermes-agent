@@ -1595,6 +1595,14 @@ Post-rebase fixes found by validation:
   Desktop bridge as the preferred path and kept `/api/file-preview` documented
   as compatibility-only. The current Desktop type-check command is
   `npm --workspace apps/desktop run typecheck`.
+- Live synthetic Telegram smoke after restart found one more private-guard
+  false positive: Claude CLI completed the structured Hermes MCP tool run and
+  returned the expected final text, but the visible-tool-simulation guard
+  treated the legitimate final line `Verwendete Hermes MCP Tools:
+  mcp__hermes__...` as poison and retried the turn. The guard now allows plain
+  final mentions/listings of used `mcp__hermes__...` tools while still blocking
+  XML `<invoke>`, Markdown `tool` fences, `function_results:`, JSON tool-call
+  snippets, and shell fences that claim execution without structured tool_use.
 
 Post-rebase invariants checked:
 
@@ -1624,6 +1632,7 @@ Combined CLI/Gateway/TUI regression sweep: 686 passed
 Desktop typecheck: passed
 Desktop UI script (`npm --workspace apps/desktop run test:ui`): 82 files passed, 588 tests passed
 Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs`): 179 passed, 1 skipped
+Post-live-smoke Claude CLI guard regression (`tests/agent/test_claude_cli_runtime.py`): 64 passed, 1 warning
 ```
 
 Still required before declaring the update live:

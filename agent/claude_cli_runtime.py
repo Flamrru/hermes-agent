@@ -119,6 +119,14 @@ _CLAUDE_CLI_TOOL_FENCE_BLOCK_RE = re.compile(
     r"`{3,}[^\n`]*tool[^\n`]*\n(?P<body>.*?)\n`{3,}",
     re.DOTALL | re.IGNORECASE,
 )
+_CLAUDE_CLI_VISIBLE_MCP_JSON_TOOL_RE = re.compile(
+    r"(?:"
+    r"['\"]name['\"]\s*:\s*['\"]mcp__hermes__"
+    r"|"
+    r"^\s*mcp__hermes__[A-Za-z0-9_]+\s*\n\s*\{"
+    r")",
+    re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
 _CLAUDE_CLI_SHELL_FENCE_BLOCK_RE = re.compile(
     r"`{3,}[ \t]*(?:bash|sh|shell|zsh)[^\n`]*\n(?P<command>.*?)\n`{3,}",
     re.DOTALL | re.IGNORECASE,
@@ -315,13 +323,13 @@ def _looks_like_claude_cli_visible_tool_poison(
         return True
     if "tool ran without output or completion confirmation" in lower:
         return True
-    if "mcp__hermes__" in lower:
-        return True
     if "function_results:" in lower:
         return True
     if "<invoke" in lower:
         return True
     if _CLAUDE_CLI_TOOL_FENCE_BLOCK_RE.search(value):
+        return True
+    if _CLAUDE_CLI_VISIBLE_MCP_JSON_TOOL_RE.search(value):
         return True
     if _looks_like_claude_cli_shell_execution_artifact(value):
         return True
