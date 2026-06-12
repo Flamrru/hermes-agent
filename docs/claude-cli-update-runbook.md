@@ -1753,3 +1753,38 @@ Still required before declaring this follow-up update live:
 5. Build and deploy the MacBook Desktop app from the final private HEAD, then
    verify the deployed install-stamp matches that HEAD.
 ```
+
+Real checkout rollout status:
+
+```text
+Real checkout was reset to validated scratch HEAD and pushed only to private.
+Gateway/dashboard were restarted from the matching checkout.
+Backend update check after restart reported behind=0 and update_available=false.
+
+Synthetic Telegram tool smoke on old isolated DM target telegram:990104346:
+- terminal -> write_file -> read_file -> search_files OK.
+- Main request used mode=resume, delta_messages=1, context_changed=False,
+  prefix_changed=False.
+- Follow-up read_file turn also used mode=resume, delta_messages=1,
+  context_changed=False, prefix_changed=False.
+- Cache-write buckets were high on this old synthetic target because the chat
+  already contained many previous update smokes. Treat this target as functional
+  coverage, not as a clean token-efficiency benchmark.
+
+Synthetic Telegram browser/vision smoke on fresh DM target telegram:990104812:
+- browser_navigate -> browser_vision -> write_file -> read_file OK.
+- Fresh main request used prompt_chars=758 and then browser_vision routed
+  through task_id=auxiliary:vision with tools=0 and cli_images=1.
+- Title generation stayed on the tool-less Haiku auxiliary path; no user-visible
+  title error was emitted.
+- Resume follow-up used mode=resume, delta_messages=1, context_changed=False,
+  prefix_changed=False.
+- No visible-tool-simulation warning appeared for the follow-up update smokes.
+```
+
+Still required before declaring this follow-up update fully live:
+
+```text
+Build and deploy the MacBook Desktop app from the final private HEAD, then
+verify the deployed install-stamp matches that HEAD.
+```
