@@ -1870,6 +1870,16 @@ Synthetic Telegram-shaped capability smoke on fresh DM target telegram:990106616
 - skills_list OK: 24 categories, 127 skills.
 - cronjob action=list OK: 9 jobs listed, no jobs created/updated/deleted.
 
+True Telegram delivery smoke on Runbook target telegram:-1003728516880:82:
+- terminal -> write_file -> read_file OK.
+- `--deliver-response` returned ok=true and response=null because the final was
+  sent through the Telegram adapter.
+- Gateway logged final delivery already confirmed and response ready for
+  chat=-1003728516880, response=107 chars.
+- The target had an old Claude CLI binding, so the request correctly restarted
+  fresh with fresh_reason=runtime_contract_version_mismatch instead of reusing
+  stale tool-contract context.
+
 State persistence check:
 - User turns, final assistant rows, and observed Claude-CLI Hermes MCP
   assistant/tool audit rows were present in state.db for the smoke sessions.
@@ -1879,8 +1889,8 @@ State persistence check:
 MacBook Desktop:
 - Previous installed stamp before this rollout was
   0cc0ee1a006c21deeb8f2913d78d26503ef52c95.
-- Rebuild and deploy the MacBook bundle from the final private HEAD after this
-  runbook update, then verify the remote
+- Rebuild and deploy the MacBook bundle from the final private HEAD after the
+  last runbook update, then verify the remote
   /Applications/Hermes.app/Contents/Resources/install-stamp.json commit equals
   `git rev-parse HEAD`.
 ```
