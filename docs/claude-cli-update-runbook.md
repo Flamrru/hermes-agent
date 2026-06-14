@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-12, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-14, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -1844,15 +1844,43 @@ Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs 
 git diff --check: passed
 ```
 
-Still required before this update is live:
+Real checkout rollout and live-smoke status:
 
 ```text
-1. Reset the real private checkout to the validated scratch HEAD.
-2. Push only to private with force-with-lease; never push origin.
-3. Restart Gateway/dashboard from the matching checkout.
-4. Run Telegram-shaped Claude CLI smokes: tool/resume/browser/vision/image-ish
-   paths and inspect logs for resume, delta_messages=1, stable prompt/cache
-   shape, and no visible fake tool replay.
-5. Build and deploy the MacBook Desktop app from the final private HEAD and
-   verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+Real checkout was reset to the validated scratch HEAD and pushed only to
+private. Do not push origin.
+Gateway/dashboard were restarted from the matching checkout.
+Backend update check reported behind=0 and update_available=false.
+
+Synthetic Telegram-shaped smoke on fresh DM target telegram:990106614:
+- terminal -> write_file -> read_file -> search_files OK.
+- Follow-up read_file/terminal turn reused the same session.
+- Follow-up request logged mode=resume, delta_messages=1,
+  context_changed=False, prefix_changed=False.
+
+Synthetic Telegram-shaped browser/vision smoke on fresh DM target
+telegram:990106615:
+- browser_navigate -> browser_vision -> write_file -> read_file OK.
+- Vision auxiliary request logged task_id=auxiliary:vision,
+  input_format=stream-json, tools=0, cli_images=1.
+- Follow-up read_file/search_files turn logged mode=resume,
+  delta_messages=1, context_changed=False, prefix_changed=False.
+
+Synthetic Telegram-shaped capability smoke on fresh DM target telegram:990106616:
+- skills_list OK: 24 categories, 127 skills.
+- cronjob action=list OK: 9 jobs listed, no jobs created/updated/deleted.
+
+State persistence check:
+- User turns, final assistant rows, and observed Claude-CLI Hermes MCP
+  assistant/tool audit rows were present in state.db for the smoke sessions.
+- No current 2026-06-14 smoke log contained visible-tool-simulation warnings,
+  auxiliary title user-visible failures, or ERROR/WARNING rows.
+
+MacBook Desktop:
+- Previous installed stamp before this rollout was
+  0cc0ee1a006c21deeb8f2913d78d26503ef52c95.
+- Rebuild and deploy the MacBook bundle from the final private HEAD after this
+  runbook update, then verify the remote
+  /Applications/Hermes.app/Contents/Resources/install-stamp.json commit equals
+  `git rev-parse HEAD`.
 ```
