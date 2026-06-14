@@ -1788,3 +1788,71 @@ Still required before declaring this follow-up update fully live:
 Build and deploy the MacBook Desktop app from the final private HEAD, then
 verify the deployed install-stamp matches that HEAD.
 ```
+
+## 2026-06-14 Upstream Update
+
+Upstream check:
+
+```text
+origin/main advanced beyond the private Claude CLI branch.
+pre-rebase private tip: 0cc0ee1a006c21deeb8f2913d78d26503ef52c95
+backup branch: backup/claude-cli-provider-before-update-20260614-144530
+scratch branch: codex/claude-cli-provider-rebase-preview-20260614-144538
+scratch result after rebase: 64 ahead, 0 behind origin/main
+```
+
+Conflict decisions:
+
+- `tests/hermes_cli/test_model_validation.py`: kept upstream Anthropic/custom
+  live-catalog coverage and private Claude CLI static alias validation.
+- `tests/agent/test_auxiliary_main_first.py`: kept upstream runtime fallback
+  coverage and private Claude CLI main-runtime aux routing/fallback guards.
+- `hermes_constants.py`: kept upstream HOME/subprocess helpers and private
+  `xhigh`/`max` Claude CLI reasoning aliases.
+- `tests/gateway/test_document_cache.py`: merged upstream document allowlist
+  with private HTML/Office archive coverage.
+- `tests/tools/test_file_operations.py`: kept upstream policy that regular
+  Hermes control files are writable, kept OAuth/profile protection, and kept
+  the private Claude Code runtime-state write-deny message.
+- `apps/desktop/src/components/assistant-ui/thread-virtualizer.tsx`: upstream
+  removed the old virtualizer in favor of `thread-list.tsx` with
+  `use-stick-to-bottom`, so the old private virtualizer patch was treated as
+  redundant. The stale virtualizer import/tests were removed, while remaining
+  streaming test stabilization stayed.
+- `run_agent.py` / `tests/run_agent/test_compression_persistence.py`: merged
+  upstream identity-based session DB flushing with private Claude CLI shadow
+  tool persistence, multimodal DB payload normalization, and repair-tail
+  fingerprint recovery. Recovery skips repaired historical user rows so old
+  prompt fragments do not become new DB/user replay rows.
+- `hermes_state.py` / `gateway/run.py`: kept upstream schema version 16 and
+  private replay hygiene: Claude CLI shadow `assistant/tool` audit rows remain
+  searchable but are not replayed into the next prompt; legacy visible Claude
+  tool-simulation artifacts are stripped before replay.
+- Desktop settings/test follow-up: fixed an upstream/private race where the
+  toolset provider auto-expansion could overwrite a user click. Updated the
+  Windows child-process guard test to match upstream's multi-line spawn
+  formatting while still requiring `hiddenWindowsChildOptions`.
+
+Scratch validation before touching the real checkout:
+
+```text
+py_compile critical runtime/gateway/state/Desktop bridge files: passed
+Python Claude CLI/Gateway/MCP/File Safety/Provider focus matrix: 1985 passed
+Desktop typecheck: passed
+Desktop UI script (`npm --workspace apps/desktop run --silent test:ui`): 94 files passed, 676 tests passed
+Electron/build-script Node tests (`node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs`): 179 passed, 1 skipped
+git diff --check: passed
+```
+
+Still required before this update is live:
+
+```text
+1. Reset the real private checkout to the validated scratch HEAD.
+2. Push only to private with force-with-lease; never push origin.
+3. Restart Gateway/dashboard from the matching checkout.
+4. Run Telegram-shaped Claude CLI smokes: tool/resume/browser/vision/image-ish
+   paths and inspect logs for resume, delta_messages=1, stable prompt/cache
+   shape, and no visible fake tool replay.
+5. Build and deploy the MacBook Desktop app from the final private HEAD and
+   verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+```
