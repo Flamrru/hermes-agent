@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-14, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-16, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -1893,4 +1893,75 @@ MacBook Desktop:
   last runbook update, then verify the remote
   /Applications/Hermes.app/Contents/Resources/install-stamp.json commit equals
   `git rev-parse HEAD`.
+```
+
+## 2026-06-16 Upstream Update
+
+Upstream check:
+
+```text
+origin/main advanced beyond the private Claude CLI branch.
+pre-rebase private tip: d9bcad688f3e6e26a7540a1143a6a3a5942e20ad
+origin/main tip: c6b0eb4de0e5010a752e312c0577a4d04d2a08a5
+merge-base: 2c174bce2408f5d6810b0f16dbd55cb65cd1c6e3
+backup branch: backup/claude-cli-provider-before-update-20260616-132752
+scratch branch: codex/claude-cli-provider-rebase-preview-20260616-132752
+pre-rebase distance: 67 ahead, 118 behind origin/main
+scratch result after rebase: 66 ahead, 0 behind origin/main
+```
+
+Conflict decisions:
+
+- `gateway/run.py` during `Keep Claude CLI title failures out of chat`:
+  upstream now suppresses Gateway auto-title failures with a local debug-only
+  failure callback at the call site. The older private helper
+  `_title_failure_callback_for_agent()` and its narrow unit test were treated
+  as redundant and removed so upstream's new `_resolve_progress_thread_id()`
+  helper stays intact.
+- `apps/desktop/src/lib/media.remote.test.ts` during
+  `Fix desktop previews and transcript replay hygiene`: kept upstream
+  `mediaExternalUrl` authenticated-download coverage and private
+  `gatewayFilePreviewPath` / `gatewayFileTextPreview` coverage. This preserves
+  both the new upstream remote artifact-download path and the private
+  gateway-local text preview compatibility path.
+
+Post-rebase invariants checked in scratch:
+
+- Claude CLI runtime contract remains
+  `system-prompt-v7-mcp-toolsearch-opus-1m`.
+- Tool-enabled main turns still use `--tools ToolSearch`,
+  `--strict-mcp-config`, and `--allowedTools mcp__hermes__*`.
+- Tool-less auxiliary calls still avoid the MCP bridge.
+- Opus 4.6/4.7/4.8 still normalize to the Claude Code `[1m]` route unless
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`.
+- Claude CLI usage normalization still surfaces cached/cache-write buckets.
+- Compact/sidechain transcript artifacts and visible tool-simulation artifacts
+  are still filtered or guarded.
+- `git diff --check` passed.
+
+Scratch validation before touching the real checkout:
+
+```text
+npm install --ignore-scripts in scratch: passed
+py_compile critical runtime/gateway/state/Desktop bridge files: passed
+Python Claude CLI/Gateway/MCP/File Safety/Provider focus matrix: 1863 passed
+Desktop typecheck: passed
+Electron/build-script Node tests: 195 passed, 1 skipped
+Desktop UI script (`npm --workspace apps/desktop run --silent test:ui`):
+  96 files passed, 695 tests passed
+git diff --check: passed
+```
+
+Still required before this update is live:
+
+```text
+1. Apply the validated scratch HEAD to the real private checkout.
+2. Push only to private with force-with-lease; never push origin.
+3. Restart Gateway/dashboard from the matching checkout.
+4. Run Telegram-shaped Claude CLI smokes: tool/resume/browser/vision/capability
+   paths and inspect logs for resume, delta_messages=1, stable prompt/cache
+   shape, and no visible fake tool replay.
+5. Run at least one true Telegram delivery smoke.
+6. Build and deploy the MacBook Desktop app from the final private HEAD and
+   verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
 ```
