@@ -1952,16 +1952,66 @@ Desktop UI script (`npm --workspace apps/desktop run --silent test:ui`):
 git diff --check: passed
 ```
 
-Still required before this update is live:
+Real checkout rollout and live-smoke status:
 
 ```text
-1. Apply the validated scratch HEAD to the real private checkout.
-2. Push only to private with force-with-lease; never push origin.
-3. Restart Gateway/dashboard from the matching checkout.
-4. Run Telegram-shaped Claude CLI smokes: tool/resume/browser/vision/capability
-   paths and inspect logs for resume, delta_messages=1, stable prompt/cache
-   shape, and no visible fake tool replay.
-5. Run at least one true Telegram delivery smoke.
-6. Build and deploy the MacBook Desktop app from the final private HEAD and
-   verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`.
+real checkout reset to validated scratch head: b8c8744f9c460da21cb53f78e2b0dc42d76bd246
+private push: passed, force-with-lease to private/codex/claude-cli-provider only
+origin push: not performed
+Gateway/dashboard restart: passed
+
+synthetic telegram tool/resume smoke:
+  target telegram:990106716
+  session 20260616_133916_e0f3c7fa
+  marker CLI_UPDATE_20260616_TOOL_01 / CLI_UPDATE_20260616_RESUME_02
+  tools terminal, write_file, read_file, search_files
+  follow-up mode=resume, delta_messages=1, context_changed=False,
+  prefix_changed=False
+
+synthetic telegram browser/vision/resume smoke:
+  target telegram:990106717
+  session 20260616_134028_d8d8be90
+  marker CLI_UPDATE_20260616_VISION_03 / CLI_UPDATE_20260616_VISION_RESUME_04
+  tools browser_navigate, browser_vision, write_file, read_file, search_files
+  vision aux used task_id=auxiliary:vision, input_format=stream-json,
+  tools=0, cli_images=1
+  follow-up mode=resume, delta_messages=1, context_changed=False,
+  prefix_changed=False
+
+synthetic telegram capability smoke:
+  target telegram:990106718
+  session 20260616_134144_611e709b
+  marker CLI_UPDATE_20260616_CAPABILITY_05
+  tools skills_list and cronjob action=list
+  result technically passed: 24 skill categories observed, cronjob listed
+  10 jobs without mutating them
+  note: response text had a stray "CLF" prefix before the marker; logs showed
+  no runtime/tool/gateway error, so this was treated as model text noise rather
+  than a routing failure.
+
+true Telegram delivery smoke:
+  target telegram:-1003728516880:82, user 927418123
+  marker CLI_UPDATE_20260616_DELIVERY_06
+  --deliver-response returned ok=true and response=null because final delivery
+  happened through the Telegram adapter
+  Gateway logged delivery confirmation and response ready
+  runtime used mode=resume and delta_messages=1
+  context_changed=True only because upstream changed the advertised Hermes tool
+  schema from 33 tools to 31 tools after the update
+
+state/log audit:
+  user turns, final assistant rows, and observed claude-cli Hermes MCP
+  assistant/tool audit rows were present for the smoke sessions
+  no 2026-06-16 smoke log row contained ERROR, WARNING, visible tool
+  simulation, auxiliary title user-visible failure, or current-turn failure
+  background skill review scheduled after the true delivery smoke and completed
+  as a no-op
+
+MacBook Desktop:
+  before final deployment, the installed MacBook stamp was still the previous
+  private commit d9bcad688f3e6e26a7540a1143a6a3a5942e20ad
+  build and deploy the MacBook Desktop bundle from the final private HEAD that
+  includes this runbook note, then verify
+  /Applications/Hermes.app/Contents/Resources/install-stamp.json equals that
+  final private HEAD.
 ```
