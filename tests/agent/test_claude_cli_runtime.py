@@ -1818,6 +1818,7 @@ def test_runtime_model_switch_passes_requested_model_on_resume(tmp_path, monkeyp
 def test_claude_cli_env_clears_host_managed_and_provider_vars(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "api-key")
     monkeypatch.setenv("ANTHROPIC_API_TOKEN", "api-token")
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "oauth-token")
     monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "headers")
     monkeypatch.setenv("ANTHROPIC_UNIX_SOCKET", "socket")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/tmp/claude-config")
@@ -1829,12 +1830,26 @@ def test_claude_cli_env_clears_host_managed_and_provider_vars(monkeypatch):
 
     assert "ANTHROPIC_API_KEY" not in env
     assert "ANTHROPIC_API_TOKEN" not in env
+    assert "ANTHROPIC_TOKEN" not in env
     assert "ANTHROPIC_CUSTOM_HEADERS" not in env
     assert "ANTHROPIC_UNIX_SOCKET" not in env
     assert "CLAUDE_CONFIG_DIR" not in env
     assert "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST" not in env
     assert "CLAUDE_CODE_USE_VERTEX" not in env
     assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-token"
+
+
+def test_claude_cli_env_prefers_explicit_claude_code_oauth_token(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_TOKEN", "anthropic-oauth-token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token")
+    monkeypatch.setenv("CLAUDE_CODE_USE_VERTEX", "1")
+
+    env = build_claude_cli_subprocess_env()
+
+    assert "ANTHROPIC_TOKEN" not in env
+    assert "CLAUDE_CODE_USE_VERTEX" not in env
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "claude-code-oauth-token"
 
 
 def test_runtime_raises_with_cli_stderr(tmp_path, monkeypatch):

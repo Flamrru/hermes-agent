@@ -48,6 +48,7 @@ _ENV_CLEAR_PREFIXES = (
 _ENV_CLEAR_EXACT = {
     "CLAUDE_CONFIG_DIR",
 }
+_CLAUDE_CODE_OAUTH_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 
 _CLI_SESSION_LOCKS: dict[str, threading.Lock] = {}
 _CLI_SESSION_LOCKS_GUARD = threading.Lock()
@@ -502,6 +503,14 @@ def resolve_agent_runtime_cwd(default: str | None = None) -> str:
 
 def build_claude_cli_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
+    # Hermes stores Claude subscription/setup tokens in ANTHROPIC_TOKEN. Claude
+    # Code's CLI expects the same OAuth token as CLAUDE_CODE_OAUTH_TOKEN. Keep
+    # blocking API/provider env leakage, but pass this one auth token through
+    # under the CLI-native name so every Hermes profile can use Claude Code.
+    oauth_token = (
+        str(env.get(_CLAUDE_CODE_OAUTH_ENV) or "").strip()
+        or str(env.get("ANTHROPIC_TOKEN") or "").strip()
+    )
     for key in list(env.keys()):
         if key in _ENV_CLEAR_EXACT or any(key.startswith(prefix) for prefix in _ENV_CLEAR_PREFIXES):
             env.pop(key, None)
@@ -513,6 +522,8 @@ def build_claude_cli_subprocess_env(extra: dict[str, str] | None = None) -> dict
     env.pop("ANTHROPIC_OAUTH_TOKEN", None)
     env.pop("ANTHROPIC_UNIX_SOCKET", None)
     env.pop("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", None)
+    if oauth_token:
+        env[_CLAUDE_CODE_OAUTH_ENV] = oauth_token
     if extra:
         env.update({k: v for k, v in extra.items() if v is not None})
     return env
