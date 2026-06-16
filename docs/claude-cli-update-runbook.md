@@ -18,6 +18,33 @@ the detailed chronology below, but do not duplicate it here.
 
 - Private branch only. Push only to `private` (`Flamrru/hermes-agent-private`),
   never to `origin` (`NousResearch/hermes-agent`).
+- Production multibot state: `default` and `chief_of_staff` are both real
+  Hermes profiles with their own gateway processes. This is intentional
+  Hermes architecture, not a duplicate process leak. Do not uninstall, stop,
+  or delete `chief_of_staff` during updates unless the user explicitly asks for
+  that profile to be removed. Manage it with `hermes --profile chief_of_staff
+  gateway <status|restart|start|stop>` and keep the default profile managed
+  with `hermes gateway <...>`.
+- Multi-profile gateway posture: the default profile owns Kanban dispatcher /
+  notifier work (`kanban.dispatch_in_gateway: true`). Named bot profiles such
+  as `chief_of_staff` should keep `kanban.dispatch_in_gateway: false` so they
+  still handle their own Telegram/platform traffic but do not open duplicate
+  Kanban dispatcher/watchers. See `docs/kanban/multi-gateway.md`.
+- Profile isolation is expected: `default` uses `~/.hermes/`; `chief_of_staff`
+  uses `~/.hermes/profiles/chief_of_staff/`. Sessions, memories, logs,
+  config, Claude-CLI session bindings, and context/compression state are
+  profile-scoped. The bots should have feature parity through the same Hermes
+  pipeline, but they should not share conversation context or memory unless the
+  profile files are intentionally copied.
+- Claude CLI auth for multibot profiles is profile-env based. Hermes persists
+  Claude subscription/setup OAuth tokens as `ANTHROPIC_TOKEN`; the private
+  Claude CLI runtime maps that value to Claude Code's native
+  `CLAUDE_CODE_OAUTH_TOKEN` for the subprocess while still stripping API-key
+  and provider-management env vars. Preserve this behavior in
+  `agent/claude_cli_runtime.py::build_claude_cli_subprocess_env`. Never print
+  token values. If a plain shell `claude auth status` says `loggedIn: false`,
+  do not conclude Hermes is broken until the profile `.env` token path and a
+  gateway smoke have been checked.
 - Main Claude turns are routed through Claude CLI as a provider adapter:
   Hermes system prompt via `--system-prompt`, Hermes tools through MCP,
   follow-ups through `--resume`, normal follow-ups with `delta_messages=1`.
@@ -2015,3 +2042,102 @@ MacBook Desktop:
   /Applications/Hermes.app/Contents/Resources/install-stamp.json equals that
   final private HEAD.
 ```
+
+## 2026-06-16 Multibot / Chief Of Staff Recovery
+
+What happened:
+
+- The host is intentionally running a multibot setup. `chief_of_staff` is a
+  real named Hermes profile, not a stale duplicate of the default gateway.
+- Hermes' intended architecture is one gateway process per active profile. On
+  this machine the expected running set is currently:
+  - `default` via `hermes gateway ...`
+  - `chief_of_staff` via `hermes --profile chief_of_staff gateway ...`
+- A bad diagnostic path temporarily treated `chief_of_staff` as a possible
+  duplicate and stopped/uninstalled it. That was wrong. It was restored with
+  `hermes --profile chief_of_staff gateway install/start`.
+
+Correct profile posture:
+
+- Keep both `default` and `chief_of_staff` installed/running unless the user
+  explicitly asks to remove a profile.
+- `default` owns Kanban dispatcher/notifier.
+- `chief_of_staff` keeps:
+
+```yaml
+kanban:
+  dispatch_in_gateway: false
+```
+
+- `chief_of_staff` has its own Telegram bot token and own profile directory.
+  Do not merge its sessions/memory/context into `default`.
+- `chief_of_staff` currently has WhatsApp disabled; do not infer failure from
+  that if Telegram is connected and the profile is intended as a Telegram bot.
+
+Claude CLI auth fix:
+
+- Symptom after restoring/restarting `chief_of_staff`: Telegram connected, but
+  Claude CLI model calls failed with `Not logged in - Please run /login`.
+- Root cause: new Claude Code CLI subprocesses require
+  `CLAUDE_CODE_OAUTH_TOKEN`; Hermes profile envs store the same subscription
+  token as `ANTHROPIC_TOKEN`. The default profile had a token, the named
+  profile did not.
+- Runtime patch committed as
+  `b19c5080d Pass Claude CLI OAuth token to subprocesses`:
+  `build_claude_cli_subprocess_env()` now captures
+  `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_TOKEN` before stripping provider env
+  vars, then re-injects only `CLAUDE_CODE_OAUTH_TOKEN` for the Claude CLI
+  subprocess. API keys and provider-management env vars remain stripped.
+- The `chief_of_staff` profile `.env` was updated locally to contain a set
+  `ANTHROPIC_TOKEN` matching the working subscription token. This secret is
+  intentionally not committed. Future machines/profiles must have their own
+  profile `.env` token populated.
+
+Verification performed after the fix:
+
+```text
+Unit tests:
+  tests/agent/test_claude_cli_runtime.py::test_claude_cli_env_clears_host_managed_and_provider_vars
+  tests/agent/test_claude_cli_runtime.py::test_claude_cli_env_prefers_explicit_claude_code_oauth_token
+  result: 2 passed
+
+Gateway state:
+  hermes gateway list
+  default running
+  chief_of_staff running
+
+Default synthetic smoke:
+  target telegram:990106730
+  response DEFAULT_CLI_AUTH_AFTER_PATCH_01 OK
+
+Chief synthetic smoke:
+  target telegram:990106731
+  response CHIEF_CLI_AUTH_AFTER_PATCH_01 OK
+
+Chief Hermes MCP tool smoke:
+  target telegram:990106732
+  requested terminal tool: printf CHIEF_TOOL_AFTER_PATCH_01_OK
+  response CHIEF_TOOL_AFTER_PATCH_01 OK
+
+Observed logs:
+  chief main call used model=claude-opus-4-8[1m]
+  tools=31 through Hermes MCP
+  title_generation routed through claude-cli Haiku with tools=0
+  terminal tool completed through Hermes MCP
+  cached_tokens observed on the Chief tool smoke
+```
+
+Next-update checklist for multibot safety:
+
+1. Before update/rebase, run `hermes gateway list` and note every active
+   profile. Do not assume extra profiles are duplicates.
+2. Preserve `docs/kanban/multi-gateway.md` behavior: one gateway process per
+   profile, only one profile dispatches Kanban.
+3. Preserve the OAuth mapping in
+   `agent/claude_cli_runtime.py::build_claude_cli_subprocess_env`.
+4. After restarting, test both default and `chief_of_staff` through gateway
+   smoke, not only a plain shell `claude auth status`.
+5. For `chief_of_staff`, include at least one Hermes MCP tool smoke so the
+   parent-tool-proxy path is verified, not just text completion.
+6. Confirm title generation remains non-user-visible on failure and routes
+   through Claude CLI auxiliary Haiku with `tools=0`.
