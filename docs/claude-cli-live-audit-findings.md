@@ -893,3 +893,99 @@ Open findings to fix or decide:
      image-extension allowlist and 25 MiB cap.
    - Remote Desktop preview first uses the Gateway REST bridge; local Electron
      IPC remains fallback for local/older cases.
+
+## 2026-06-18 Long-Session Memory / Interrupt Parity Audit
+
+Status: audit and fix plan only. No code changes were made in this pass.
+
+1. Parity boundary:
+   - Preserve upstream Hermes behavior. Claude CLI remains only the model
+     transport; Hermes must still own tools, SessionDB history, memory, skills,
+     Gateway routing, and user-visible progress.
+   - Fixes should harden the Claude-CLI adapter and Gateway around existing
+     Hermes mechanisms. Do not add a second agent loop, tool journal, memory
+     system, or provider-specific workflow.
+
+2. Evidence from the 2026-06-18 Airbnb/Zigarren confusion:
+   - The Airbnb Telegram thread and the Zigarren thread are distinct Hermes
+     sessions in `state.db`:
+     - Airbnb: `20260606_094914_efc94606`, key
+       `agent:main:telegram:group:-1003728516880:508`, title
+       `Basel Airbnb Nachrichten ueberwachen`.
+     - Zigarren: `20260614_124446_76d1deb3`, title
+       `Setting Up Cigar Collection Tracking`.
+   - Around 09:18 local time, an Airbnb turn executed a Hermes MCP
+     `execute_code` side effect and the external API returned success. Do not
+     expose the raw secret that appeared in the Claude CLI transcript.
+   - The same turn hit bounded memory full
+     (`2,198/2,200` chars) and the foreground model then replaced an unrelated
+     Zigarren memory entry. This is global memory curation leaking into a live
+     task scope, not proof that the two chat sessions were merged.
+   - Around 09:19 local time a new user message interrupted the still-running
+     Claude CLI process. Logs then showed:
+     `Session DB flush cursor invalid after message repair ... recovering
+     assistant/tool rows by diff`, followed by a new `mode=fresh` request with
+     `delta_messages=77` and `fresh_reason=no_new_messages`.
+   - No Claude Code compact marker was found in that slice. The visible issue
+     was an interrupt/message-repair/fresh-replay edge, not confirmed Claude
+     CLI compaction.
+   - Later audit turns produced normal Claude-CLI shadow tool rows in
+     `state.db`, but the earlier side effect was not cleanly represented as a
+     durable observed Hermes tool row before the interrupt/fresh replay.
+   - One Gateway log line tagged cache invalidation for the Airbnb key with the
+     Zigarren session id. Treat this as a possible logging context or cache
+     isolation bug until proven otherwise; it is not enough evidence to claim a
+     real DB session mix.
+
+3. Native/upstream comparison:
+   - Upstream Hermes memory is bounded and already returns `current_entries`
+     plus instructions to consolidate by replace/remove when full.
+   - The private Claude-CLI branch adds richer memory-full recovery guidance and
+     background-review prompting. That is useful for background review, but it
+     can make live foreground turns over-eager to edit unrelated global memory.
+   - Therefore "memory is full" is not itself a bug. The parity gap is scoped
+     recovery behavior inside live turns, especially after interrupts.
+
+4. Core parity-preserving fixes:
+   - Claude-CLI shadow tool durability: persist completed
+     `mcp__hermes__*` tool call/result observations through the existing
+     `SessionDB.append_message(... observed=True, platform_message_id=
+     "claude-cli:...")` path as soon as they are known or during abort cleanup.
+     Do not wait only for the final assistant message.
+   - Interrupt finalization contract: if Claude CLI is interrupted after a
+     Hermes tool side effect or parseable stdout, the adapter must either
+     finalize and persist that turn deterministically or discard/invalidate the
+     partial result and binding consistently. It must not leave a state where a
+     side effect happened but the next fresh replay cannot see it.
+   - Foreground memory-full scope: do not hard-code chat/domain classes into the
+     memory tool. Upstream memory is global. First make the private foreground
+     recovery guidance less aggressive, or keep richer consolidation guidance
+     mainly in background review. A live foreground turn should consolidate only
+     when an overlapping/stale entry is obvious; otherwise it should skip or ask
+     instead of editing unrelated memories just to fit a new fact. Reproduce
+     against upstream-native behavior before changing core memory semantics.
+   - Gateway cache/session invariant: before reusing a cached agent, verify the
+     cached agent session id still matches the current `SessionEntry` session
+     id. If not, evict and rebuild. Also reset logging context around cache
+     invalidation and runner dispatch so cross-session log prefixes cannot
+     hide real bugs.
+   - Damaged-session hygiene: old sessions that need repeated
+     message-alternation repair should be cleaned by a native-style offline
+     repair or clean handoff. Do not rely on per-turn repair forever for a
+     production Telegram thread.
+
+5. Non-core workflow hardening:
+   - Business send wrapper and secret hygiene: Smoobu/Airbnb guest replies
+     should go through the project wrapper/skill with idempotency and audit
+     logging. Raw external API keys must not be embedded in arbitrary
+     `execute_code` snippets or persisted Claude CLI transcripts. This belongs
+     in the business-agent workflow/skill layer, not in Hermes core.
+
+6. Validation before calling it fixed:
+   - Unit/integration coverage for interrupt-after-tool, stale flush cursor,
+     cache session-id mismatch, foreground memory-full scoping, and repeated
+     repair sessions.
+   - Real Telegram-shaped Gateway turns after the code change: a normal
+     multi-turn tool flow, an interrupted long tool flow, a memory-full
+     scenario, and a follow-up that proves the previous turn's side effects are
+     visible without starting an unrelated fresh session.

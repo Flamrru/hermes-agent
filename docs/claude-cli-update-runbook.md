@@ -271,6 +271,15 @@ the detailed chronology below, but do not duplicate it here.
   Memory-full is expected bounded-memory behavior; failed adds return
   `current_entries`, recovery guidance, and next actions so the model can
   consolidate by replace/remove and retry instead of giving up.
+- Open 2026-06-18 parity audit: long live sessions can still expose
+  interrupt/replay and foreground memory-scope edges. An interrupted Claude-CLI
+  turn may complete a Hermes MCP side effect before its shadow tool rows/final
+  state are durably represented, and memory-full recovery may overreach into
+  unrelated global memories. Fix this inside the Claude-CLI adapter/Gateway
+  around existing Hermes SessionDB/tool/memory mechanisms; do not add a
+  parallel agent loop or hard-coded memory domains. Details and proposed tests
+  are in
+  `docs/claude-cli-live-audit-findings.md`.
 - Background self-improvement uses the native Hermes mechanisms; Claude CLI is
   only the model transport. Live status as of 2026-06-01:
   - Memory review is turn-based (`memory.nudge_interval`, currently 10). It is
