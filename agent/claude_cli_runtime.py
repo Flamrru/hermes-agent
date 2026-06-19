@@ -577,9 +577,9 @@ def build_claude_cli_runtime_config(
     }
 
 
-def _timeout_seconds(timeout: Any) -> float:
+def _timeout_seconds(timeout: Any) -> float | None:
     if timeout is None:
-        return _DEFAULT_TIMEOUT_SECONDS
+        return None
     if isinstance(timeout, (int, float)):
         return float(timeout)
     candidates = [
@@ -587,7 +587,7 @@ def _timeout_seconds(timeout: Any) -> float:
         for attr in ("read", "write", "connect", "pool", "timeout")
     ]
     numeric = [float(v) for v in candidates if isinstance(v, (int, float))]
-    return max(numeric) if numeric else _DEFAULT_TIMEOUT_SECONDS
+    return max(numeric) if numeric else None
 
 
 def _resolve_max_turns_arg() -> str:
@@ -1641,7 +1641,7 @@ class ClaudeCliRuntime:
         model: str,
         effort: str | None,
         system_text: str,
-        timeout_seconds: float,
+        timeout_seconds: float | None,
         resume_session_id: str | None,
         fresh_session_id: str | None,
         tool_names: list[str],

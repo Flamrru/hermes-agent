@@ -440,6 +440,11 @@ Claude CLI session behavior:
 - Claude CLI `--max-turns` must follow Hermes' own turn budget
   (`agent.max_turns` propagated as `HERMES_MAX_ITERATIONS`), not a separate
   hard-coded Claude CLI cap.
+- Claude CLI main/runtime calls must not get a hidden default wall-clock
+  subprocess timeout. If no provider `request_timeout_seconds` is configured,
+  pass no subprocess timeout and let Hermes' stale/progress watchdog observe
+  the live CLI process. Explicit auxiliary timeouts (for example title
+  generation) remain valid and should still be honored.
 - Claude CLI must run from Hermes' active workspace cwd, not the agent repo cwd.
   `run_agent.py` resolves this from `TERMINAL_CWD` / `MESSAGING_CWD` and passes
   that cwd into both the main `ClaudeCliRuntime` and the `ClaudeCLIClient`

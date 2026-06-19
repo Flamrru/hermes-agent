@@ -16,6 +16,7 @@ from agent.claude_cli_runtime import (
     ClaudeCliRuntime,
     build_claude_cli_subprocess_env,
     _resolve_max_turns_arg,
+    _timeout_seconds,
 )
 
 
@@ -32,6 +33,12 @@ def test_normalize_claude_cli_model_enables_opus_1m_context(monkeypatch):
 
     monkeypatch.setenv("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")
     assert _normalize_claude_cli_model("anthropic/claude-opus-4.8") == "claude-opus-4-8"
+
+
+def test_claude_cli_unconfigured_timeout_has_no_hard_process_cap():
+    assert _timeout_seconds(None) is None
+    assert _timeout_seconds(object()) is None
+    assert _timeout_seconds(42) == 42.0
 
 
 def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
