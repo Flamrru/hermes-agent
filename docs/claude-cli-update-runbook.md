@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-16, branch `codex/claude-cli-provider`.
+Last curated update: 2026-06-19, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -2150,3 +2150,129 @@ Next-update checklist for multibot safety:
    parent-tool-proxy path is verified, not just text completion.
 6. Confirm title generation remains non-user-visible on failure and routes
    through Claude CLI auxiliary Haiku with `tools=0`.
+
+## 2026-06-19 Rebase Record
+
+Rebased `codex/claude-cli-provider` onto current `origin/main`.
+
+Safety anchor:
+
+```text
+backup/claude-cli-provider-before-rebase-20260619-120553
+pre-rebase local tip: 91e477215
+post-rebase tip before this record: 783b2851f
+origin/main...HEAD after rebase: 0 behind, 71 ahead
+```
+
+Conflict decisions:
+
+- `tests/agent/test_auxiliary_main_first.py`: kept upstream fallback-chain
+  coverage and preserved private Claude-CLI auxiliary routing coverage.
+- `agent/auxiliary_client.py`: merged upstream `task` naming with the private
+  `auxiliary_task` alias so task-specific fallback cache and task-scoped
+  Claude-CLI aux sessions both survive.
+- `gateway/run.py`: kept upstream timestamp/replay behavior while preserving
+  Claude-CLI shadow-row filtering, observed-row replay suppression, user
+  timestamp injection, reply logging, smoke suppression, and Mattermost
+  progress gating.
+- `agent/background_review.py`: kept upstream role=`tool` summary handling and
+  preserved private Claude-CLI internal Hermes MCP action summaries.
+- `tools/memory_tool.py`: kept upstream batch-memory schema/instructions and
+  preserved full-memory recovery guidance.
+- `run_agent.py`: kept upstream timestamp persistence and preserved
+  payload/diff SessionDB recovery, including observed Claude-CLI shadow rows.
+- Replay-hygiene tests were updated to compare semantic role/content when
+  upstream now persists timestamps in history rows.
+
+Post-rebase invariants checked:
+
+- Claude CLI main turns still use the provider adapter, not the OpenAI-style
+  facade.
+- Tool-enabled calls keep `--tools ToolSearch`, `--strict-mcp-config`, and
+  `--allowedTools mcp__hermes__*`; tool-less auxiliary calls still avoid MCP.
+- Opus 4.6/4.7/4.8 still route as Claude Code `[1m]` models unless explicitly
+  disabled.
+- Hermes system prompt, tools, memory, skills, browser, context compression,
+  title generation, usage normalization, and replay hygiene remain Hermes-owned.
+- `default` and `chief_of_staff` both remain intentional profile gateway
+  processes. `chief_of_staff` was not removed or treated as a duplicate.
+
+Validation run:
+
+```text
+py_compile critical Claude CLI/Gateway/runtime files: passed
+Claude CLI/Gateway/context/provider/title focus matrix: 858 passed
+Tool/Kanban/skills sweep: 532 passed, 1 skipped
+Run-agent Claude CLI supplemental nodes: 5 passed
+Title command/generator sweep: 40 passed
+Desktop typecheck: passed
+Desktop UI script: 101 files passed, 751 tests passed
+Electron/build-script Node tests: 201 passed, 1 skipped
+```
+
+Gateway rollout and synthetic Telegram-shaped smokes:
+
+```text
+Active profiles before restart:
+  default running
+  chief_of_staff running
+  coder not running
+
+Restarted:
+  hermes gateway restart
+  hermes --profile chief_of_staff gateway restart
+
+Default smoke POST_REBASE_DEFAULT_CLI_SMOKE_01:
+  target telegram:990104346
+  tools write_file, skills_list, read_file, search_files
+  result OK
+
+Chief smoke POST_REBASE_CHIEF_CLI_TOOL_SMOKE_01:
+  target telegram:990106732
+  tool terminal
+  result OK
+
+Default browser/vision smoke POST_REBASE_BROWSER_VISION_SMOKE_01:
+  target telegram:990104347
+  tools browser_navigate, browser_vision
+  result OK
+```
+
+Log/cache audit:
+
+```text
+default smoke:
+  model=claude-opus-4-8[1m]
+  mode=resume
+  delta_messages=1
+  cached_tokens=102402
+  cache_write_tokens=75165
+
+chief smoke:
+  model=claude-opus-4-8[1m]
+  mode=resume
+  delta_messages=1
+  cached_tokens=11567
+  cache_write_tokens=11851
+
+browser/vision smoke:
+  main mode=resume, delta_messages=1
+  vision auxiliary input_format=stream-json, tools=0, cli_images=1
+  main cached_tokens=39869, cache_write_tokens=27332
+
+Recent Claude JSONL poison check:
+  no recent matches for isCompactSummary, isVisibleInTranscriptOnly,
+  function_results:, <invoke name=, or "Tool ran without output"
+```
+
+Desktop/MacBook rollout rule for this update:
+
+- The installed MacBook `/Applications/Hermes.app` was still stamped at older
+  commit `0d7bf573` before this rebase rollout.
+- After committing this record, rebuild the Desktop bundle from the final clean
+  private HEAD, restart the matching Mac Mini dashboard backend, deploy the new
+  bundle to the MacBook, clear quarantine, launch it, and verify
+  `/Applications/Hermes.app/Contents/Resources/install-stamp.json` matches the
+  same final private HEAD.
+- Push only to `private/codex/claude-cli-provider` with force-with-lease after
+  validation. Do not push to `origin`.
