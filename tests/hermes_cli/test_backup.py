@@ -1242,6 +1242,9 @@ class TestProfileRestoration:
         # Mock the wrapper dir to be inside tmp_path
         wrapper_dir = tmp_path / ".local" / "bin"
         wrapper_dir.mkdir(parents=True)
+        path_bin = tmp_path / "path-bin"
+        path_bin.mkdir()
+        monkeypatch.setenv("PATH", str(path_bin))
 
         zip_path = tmp_path / "backup.zip"
         self._make_backup_zip(zip_path, {

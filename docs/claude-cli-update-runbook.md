@@ -2276,3 +2276,83 @@ Desktop/MacBook rollout rule for this update:
   same final private HEAD.
 - Push only to `private/codex/claude-cli-provider` with force-with-lease after
   validation. Do not push to `origin`.
+
+## 2026-06-19 Fast-Follow Upstream Rebase
+
+After the first 2026-06-19 rollout, `origin/main` advanced by six small
+upstream commits:
+
+```text
+5378b9412 Merge pull request #48966 from kshitijk4poor/chore/authmap-tt-a1i
+fd27c9087 chore: add tt-a1i to AUTHOR_MAP
+df4ca2c5c Merge pull request #48953 from kshitijk4poor/salvage/issue-48848
+169952563 fix(tui): route pending-input commands via command.dispatch (#48848)
+db57a1a03 Merge pull request #48941 from kshitijk4poor/salvage-48887-backup-exclude-dirs
+e738c0833 fix(backup): exclude regeneratable dependency and cache dirs
+```
+
+Safety anchor:
+
+```text
+backup/claude-cli-provider-before-rebase-20260619-fastfollow-123248
+post-fast-follow tip before this record: 5f2ed9f48
+origin/main...HEAD after fast-follow rebase: 0 behind, 72 ahead
+```
+
+Conflict decisions:
+
+- The fast-follow rebase completed without conflicts.
+- One new upstream backup test was made hermetic: it now uses a temporary
+  `PATH` so Dio's real `/Users/dio/.local/bin/coder` command does not cause
+  the alias-restore test to skip creating the test-only `coder` wrapper. This
+  is test isolation only; product behavior still correctly refuses to overwrite
+  real commands during backup import.
+
+Validation run:
+
+```text
+py_compile critical Claude CLI/Gateway/TUI/backup files: passed
+git diff --check: passed
+Claude CLI/Gateway/context/provider/title focus matrix: 858 passed
+Backup/TUI fast-follow test group: 201 passed, 22 warnings
+```
+
+Final rollout status:
+
+```text
+Private remote force-with-lease push: passed
+Default gateway restart: passed
+Chief gateway restart: passed
+Dashboard restart: passed
+
+Default tool smoke FASTFOLLOW_DEFAULT_TOOL_01:
+  target telegram:990104350
+  tools write_file, read_file, search_files
+  result OK
+
+Default resume smoke FASTFOLLOW_DEFAULT_RESUME_02:
+  same target/session as FASTFOLLOW_DEFAULT_TOOL_01
+  mode=resume
+  delta_messages=1
+  context_changed=False
+  result OK
+
+Chief tool smoke FASTFOLLOW_CHIEF_TOOL_01:
+  target telegram:990106733
+  tool terminal
+  result OK
+
+Default browser/vision smoke FASTFOLLOW_BROWSER_VISION_01:
+  target telegram:990104351
+  tools browser_navigate, browser_vision
+  vision auxiliary input_format=stream-json, tools=0, cli_images=1
+  result OK
+
+Recent Claude JSONL poison check:
+  no matches for isCompactSummary, isVisibleInTranscriptOnly,
+  function_results:, <invoke name=, or "Tool ran without output"
+```
+
+MacBook Desktop must be rebuilt and redeployed from the final private HEAD that
+contains this record, because the first 2026-06-19 rollout stamp pointed at the
+pre-fast-follow commit.
