@@ -62,7 +62,7 @@ _HERMES_CORE_TOOLS = [
     # Clarifying questions
     "clarify",
     # Code execution + delegation
-    "execute_code", "delegate_task",
+    "execute_code", "delegate_task", "browser_delegate",
     # Cronjob management
     "cronjob",
     # Home Assistant smart home control (gated on HASS_TOKEN via check_fn)
@@ -177,6 +177,19 @@ TOOLSETS = {
             "browser_press", "browser_get_images",
             "browser_vision", "browser_console", "browser_cdp",
             "browser_dialog", "web_search"
+        ],
+        "includes": []
+    },
+
+    "browser_delegate": {
+        "description": "Delegate browser-heavy work to a constrained Codex/OpenAI child agent",
+        "tools": [
+            "browser_delegate",
+            "browser_navigate", "browser_snapshot", "browser_click",
+            "browser_type", "browser_scroll", "browser_back",
+            "browser_press", "browser_get_images",
+            "browser_vision", "browser_console", "browser_cdp",
+            "browser_dialog", "web_search", "web_extract", "vision_analyze",
         ],
         "includes": []
     },
@@ -355,6 +368,7 @@ TOOLSETS = {
             "browser_type", "browser_scroll", "browser_back",
             "browser_press", "browser_get_images",
             "browser_vision", "browser_console", "browser_cdp", "browser_dialog",
+            "browser_delegate",
             "todo", "memory",
             "session_search", "clarify",
             "execute_code", "delegate_task",

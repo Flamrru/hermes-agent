@@ -36,7 +36,9 @@ DISTRIBUTIONS = {
             "image_gen": 100,
             "terminal": 100,
             "file": 100,
-            "browser": 100
+            "moa": 100,
+            "browser": 100,
+            "browser_delegate": 100
         }
     },
     
@@ -57,6 +59,7 @@ DISTRIBUTIONS = {
         "toolsets": {
             "web": 90,       # 90% chance of web tools
             "browser": 70,   # 70% chance of browser tools for deep research
+            "browser_delegate": 70,
             "vision": 50,    # 50% chance of vision tools
             "terminal": 10   # 10% chance of terminal tools
         }
@@ -92,6 +95,7 @@ DISTRIBUTIONS = {
         "toolsets": {
             "web": 80,
             "browser": 70,   # Browser is safe (no local filesystem access)
+            "browser_delegate": 70,
             "vision": 60,
             "image_gen": 60
         }
@@ -106,7 +110,9 @@ DISTRIBUTIONS = {
             "image_gen": 50,
             "terminal": 50,
             "file": 50,
-            "browser": 50
+            "moa": 50,
+            "browser": 50,
+            "browser_delegate": 50
         }
     },
     
@@ -163,6 +169,7 @@ DISTRIBUTIONS = {
         "description": "Full browser-based web interaction with search, vision, and page control",
         "toolsets": {
             "browser": 100,  # All browser tools always available
+            "browser_delegate": 100,
             "web": 80,       # Web search for finding URLs and quick lookups
             "vision": 70     # Vision analysis for images found on pages
         }
@@ -172,7 +179,8 @@ DISTRIBUTIONS = {
     "browser_only": {
         "description": "Only browser automation tools for pure web interaction tasks",
         "toolsets": {
-            "browser": 100
+            "browser": 100,
+            "browser_delegate": 100
         }
     },
     
@@ -181,6 +189,7 @@ DISTRIBUTIONS = {
         "description": "Browser-focused distribution (browser toolset includes web_search for finding URLs since Google blocks direct browser searches)",
         "toolsets": {
             "browser": 97,   # 97% - browser tools (includes web_search) almost always available
+            "browser_delegate": 97,
             "vision": 12,    # 12% - vision analysis occasionally
             "terminal": 15   # 15% - terminal occasionally for local operations
         }
@@ -355,4 +364,3 @@ if __name__ == "__main__":
     print("-" * 40)
     print_distribution_info("image_gen")
     print_distribution_info("research")
-

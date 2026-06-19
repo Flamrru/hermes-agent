@@ -1304,6 +1304,19 @@ DEFAULT_CONFIG = {
         },
     },
 
+    # Browser delegation — high-level browser tasks stay orchestrated by the
+    # parent agent while a constrained Codex/OpenAI child performs the browser
+    # loop through Hermes' native browser/web/vision tools.
+    "browser_delegate": {
+        "provider": "openai-codex",
+        "model": "",
+        "base_url": "",
+        "api_key": "",
+        "api_mode": "codex_responses",
+        "max_steps": 30,
+        "require_confirmation_for_checkout": True,
+    },
+
     # Filesystem checkpoints — automatic snapshots before destructive file ops.
     # When enabled, the agent takes a snapshot of the working directory once
     # per conversation turn (on first write_file/patch call).  Use /rollback
@@ -5213,7 +5226,7 @@ def check_config_version() -> Tuple[int, int]:
 _KNOWN_ROOT_KEYS = {
     "_config_version", "model", "providers", "fallback_model",
     "fallback_providers", "credential_pool_strategies", "toolsets",
-    "agent", "terminal", "display", "compression", "delegation",
+    "agent", "terminal", "display", "compression", "delegation", "browser_delegate",
     "auxiliary", "moa", "custom_providers", "context", "memory", "gateway",
     "sessions", "streaming", "updates", "mcp_servers",
 }

@@ -305,6 +305,55 @@ def test_runtime_strips_legacy_hermes_invoke_markup_from_prompt_stream_and_final
     assert response.choices[0].message.content == "Ich schaue nach."
 
 
+def test_runtime_strips_false_gateway_restart_status_from_prompt_stream_and_final(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    captured = {}
+    leaked_history = (
+        "Berechtigter Zweifel. Hermes verbindet gerade neu — ich hol mir die Tools.\n\n"
+        "Warum dein Zweifel berechtigt war: der `process list` war leer, weil der "
+        "Gateway-Neustart das Tracking gekappt hat."
+    )
+    leaked_stream = (
+        "Los geht's. Hermes verbindet grad neu, ich hol die Tools.\n\n"
+        "Einziger Haken: die Auto-Benachrichtigung ist durch den Gateway-Neustart tot."
+    )
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": leaked_stream}]}}),
+            json.dumps({"type": "result", "result": leaked_stream, "session_id": "sess-runtime-status"}),
+            "",
+        ]
+    )
+    streamed = []
+
+    def fake_run(_cmd, **kwargs):
+        captured["input"] = kwargs.get("input") or ""
+        callback = kwargs.get("stdout_line_callback")
+        if callback:
+            for raw_line in stdout.splitlines(True):
+                callback(raw_line)
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(
+            model="sonnet",
+            messages=[
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": leaked_history},
+                {"role": "user", "content": "second"},
+            ],
+            tools=[{"type": "function", "function": {"name": "process", "parameters": {"type": "object"}}}],
+            stream_callback=streamed.append,
+        )
+
+    assert "Hermes verbindet" not in captured["input"]
+    assert "Gateway-Neustart" not in captured["input"]
+    assert "Hermes verbindet" not in "".join(streamed)
+    assert "Gateway-Neustart" not in response.choices[0].message.content
+    assert response.choices[0].message.content == "Los geht's."
+
+
 def test_runtime_strips_visible_mcp_tool_text_artifacts_from_prompt_stream_and_final(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     captured = {}
@@ -1439,6 +1488,61 @@ def test_runtime_mcp_text_artifact_binding_starts_fresh_session(tmp_path, monkey
                 "type": event_type,
                 "isMeta": event_type == "user",
                 "message": {"role": role, "content": [{"type": "text", "text": bad_text}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"ok","session_id":"fresh-sess"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "second"},
+    ]
+    runtime._save_binding(
+        {
+            "session_id": "old-sess",
+            "sent_message_count": 2,
+            "prefix_hash": runtime._messages_hash(messages[:2]),
+            "context_hash": runtime._context_hash(model="sonnet", messages=messages, tools=[]),
+            "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+        }
+    )
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="sonnet", messages=messages, tools=[])
+
+    assert "--resume" not in calls[0]["cmd"]
+    assert "--session-id" in calls[0]["cmd"]
+    assert "fresh_reason=binding_stale_transcript_marker" in caplog.text
+
+
+def test_runtime_false_gateway_restart_binding_starts_fresh_session(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    bad_text = (
+        "Doch, sie laufen. Warum dein Zweifel berechtigt war: der `process list` "
+        "war leer, weil der Gateway-Neustart das Tracking gekappt hat."
+    )
+    (claude_session_dir / "old-sess.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": bad_text}]},
             }
         )
         + "\n",

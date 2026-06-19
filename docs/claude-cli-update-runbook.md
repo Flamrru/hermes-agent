@@ -238,6 +238,15 @@ the detailed chronology below, but do not duplicate it here.
     `isVisibleInTranscriptOnly`, `Conversation compacted`, or `agent-acompact`
     are treated as stale and restarted fresh. If a new CLI session compacts
     during the call, its binding is not saved.
+  - 2026-06-19 runtime-status hygiene: Claude CLI must not interpret
+    ToolSearch, deferred MCP discovery, pending MCP servers, a changed tool
+    list, or an empty `process.list` as evidence of a Gateway reconnect/restart.
+    The bridge strips those false visible status claims, treats contaminated
+    Claude CLI JSONL sessions as stale, and bumped the runtime contract to
+    `system-prompt-v8-mcp-toolsearch-opus-1m-runtime-status-hygiene`. This
+    intentionally causes a one-time fresh CLI session for old contaminated
+    bindings; normal follow-ups must still use resume/delta and preserve cache
+    behavior afterward.
   - Claude CLI usage normalization now handles `api_mode=claude_cli` before the
     generic Anthropic branch. Claude Code's `input_tokens` bucket stays the
     non-cache input count, while

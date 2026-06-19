@@ -12,6 +12,7 @@ from agent.display import (
     get_cute_tool_message,
     redact_tool_args_for_display,
     set_tool_preview_max_len,
+    _detect_tool_failure,
     _render_inline_unified_diff,
     _summarize_rendered_diff_sections,
     render_edit_diff_with_delta,
@@ -274,6 +275,18 @@ class TestCuteToolMessagePreviewLength:
 
         line = get_cute_tool_message("patch", {"path": "/tmp/a.py"}, 0.1, result=result)
 
+        assert "[error]" not in line
+
+    def test_success_json_with_empty_error_is_not_marked_failed(self):
+        result = json.dumps({
+            "status": "success",
+            "success": True,
+            "summary": "ok",
+            "error": "",
+        })
+
+        assert _detect_tool_failure("browser_delegate", result) == (False, "")
+        line = get_cute_tool_message("browser_delegate", {"goal": "open example.com"}, 0.1, result=result)
         assert "[error]" not in line
 
     def test_delegate_task_batch_message_includes_goals(self):

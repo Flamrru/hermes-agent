@@ -36,7 +36,7 @@ CLAUDE_CLI_MARKER_BASE_URL = "claude-cli://local"
 
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 _SESSION_FILE_NAME = "claude_cli_sessions.json"
-_RUNTIME_CONTRACT_VERSION = "system-prompt-v7-mcp-toolsearch-opus-1m"
+_RUNTIME_CONTRACT_VERSION = "system-prompt-v8-mcp-toolsearch-opus-1m-runtime-status-hygiene"
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +127,17 @@ _CLAUDE_CLI_VISIBLE_MCP_JSON_TOOL_RE = re.compile(
     r"^\s*mcp__hermes__[A-Za-z0-9_]+\s*\n\s*\{"
     r")",
     re.DOTALL | re.IGNORECASE | re.MULTILINE,
+)
+_CLAUDE_CLI_FALSE_RECONNECT_CLAUSE_RE = re.compile(
+    r"(?:\s*(?:[-–—,;:])?\s*)?"
+    r"Hermes\s+verbindet\s+(?:gerade\s+|grad\s+)?neu"
+    r"\s*(?:[-–—,]\s*(?:ich\s+)?(?:hol(?:e)?|lade)\s+(?:mir\s+)?(?:die\s+)?Tools\.?)?",
+    re.IGNORECASE,
+)
+_CLAUDE_CLI_FALSE_GATEWAY_RESTART_LINE_RE = re.compile(
+    r"(?im)^[^\n]*(?:Gateway-Neustart|Gateway restart)[^\n]*"
+    r"(?:Tracking|process list|Prozessliste|Auto-Benachrichtigung|Benachrichtigung|notify_on_complete|mitgekillt|gekappt|gekapt|tot|dead)"
+    r"[^\n]*(?:\n|$)"
 )
 _CLAUDE_CLI_SHELL_FENCE_BLOCK_RE = re.compile(
     r"`{3,}[ \t]*(?:bash|sh|shell|zsh)[^\n`]*\n(?P<command>.*?)\n`{3,}",
@@ -337,6 +348,22 @@ def _looks_like_claude_cli_visible_tool_poison(
     return any(pattern.search(value) for pattern in _CLAUDE_CLI_FALSE_TOOL_DENIAL_PATTERNS)
 
 
+def _looks_like_claude_cli_runtime_status_hallucination(text: Any) -> bool:
+    """Detect Claude CLI confusing lazy tool discovery with Gateway lifecycle.
+
+    ToolSearch / deferred MCP discovery is an internal Claude Code state. It is
+    not evidence that Hermes or the Gateway restarted, and resuming a transcript
+    with that claim makes the model repeat the same false explanation.
+    """
+    value = str(text or "").replace("\\n", "\n")
+    if not value:
+        return False
+    return bool(
+        _CLAUDE_CLI_FALSE_RECONNECT_CLAUSE_RE.search(value)
+        or _CLAUDE_CLI_FALSE_GATEWAY_RESTART_LINE_RE.search(value)
+    )
+
+
 def _event_text_fragments(event: dict[str, Any]) -> list[str]:
     if not isinstance(event, dict):
         return []
@@ -385,6 +412,9 @@ def _strip_legacy_hermes_tool_markup(text: Any) -> str:
     value = _LEGACY_HERMES_INVOKE_BLOCK_RE.sub("\n", value)
     value = _LEGACY_HERMES_INVOKE_TAIL_RE.sub("", value)
     value = _LEGACY_HERMES_MALFORMED_NOTICE_RE.sub("", value)
+    value = _CLAUDE_CLI_FALSE_GATEWAY_RESTART_LINE_RE.sub("\n", value)
+    value = _CLAUDE_CLI_FALSE_RECONNECT_CLAUSE_RE.sub("", value)
+    value = re.sub(r"[ \t]+([.,;:!?])", r"\1", value)
     return re.sub(r"\n{3,}", "\n\n", value)
 
 
@@ -1049,7 +1079,12 @@ def _claude_cli_mcp_tool_prompt(tool_names: Iterable[str] | None) -> str:
         "`hermes - Bash (MCP)`, XML `<invoke ...>`, Markdown ```tool fences, "
         "JSON snippets, and visible shell-code fences. Those are not execution. "
         "Claude Code's native `ToolSearch` may be used only to inspect the "
-        "available MCP surface; actual work must use `mcp__hermes__...` tools."
+        "available MCP surface; actual work must use `mcp__hermes__...` tools. "
+        "ToolSearch, pending MCP servers, deferred tool discovery, or a changed "
+        "tool list are not Gateway reconnects or restarts. Never tell the user "
+        "Hermes/Gateway restarted or reconnected unless an explicit Gateway "
+        "event or verified log/process evidence shows that. If `process.list` "
+        "is empty, verify registry/OS/logs before explaining why."
     )
 
 
@@ -1069,6 +1104,12 @@ def _system_prompt_text(
         "Do not act as Claude Code or its native CLI. Preserve the Hermes Agent "
         "identity, memory/skill behavior, gateway semantics, approvals, cwd, "
         "and user-visible progress from this system prompt."
+    )
+    chunks.append(
+        "Runtime status hygiene: lazy MCP/tool discovery, ToolSearch, a pending "
+        "MCP server, or a missing/empty process.list result is not evidence of "
+        "a Hermes Gateway restart. Do not invent Gateway restart/reconnect "
+        "explanations; inspect actual Gateway logs/process state first."
     )
     chunks.append(_claude_cli_mcp_tool_prompt(tool_names))
     return "\n\n".join(chunks).strip()
@@ -1481,6 +1522,7 @@ class ClaudeCliRuntime:
                         event = None
                     if isinstance(event, dict) and any(
                         _looks_like_claude_cli_visible_tool_poison(fragment, tool_names=("__any__",))
+                        or _looks_like_claude_cli_runtime_status_hallucination(fragment)
                         for fragment in _event_text_fragments(event)
                     ):
                         return True
