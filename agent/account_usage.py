@@ -79,7 +79,7 @@ def _format_reset(dt: Optional[datetime]) -> str:
     delta = dt - _utc_now()
     total_seconds = int(delta.total_seconds())
     if total_seconds <= 0:
-        return f"now ({local_dt.strftime('%Y-%m-%d %H:%M %Z')})"
+        return f"now ({local_dt.strftime('%d.%m. %H:%M')})"
     hours, rem = divmod(total_seconds, 3600)
     minutes = rem // 60
     if hours >= 24:
@@ -89,7 +89,7 @@ def _format_reset(dt: Optional[datetime]) -> str:
         rel = f"in {hours}h {minutes}m"
     else:
         rel = f"in {minutes}m"
-    return f"{rel} ({local_dt.strftime('%Y-%m-%d %H:%M %Z')})"
+    return f"{rel} ({local_dt.strftime('%d.%m. %H:%M')})"
 
 
 def render_account_usage_lines(snapshot: Optional[AccountUsageSnapshot], *, markdown: bool = False) -> list[str]:
@@ -107,7 +107,7 @@ def render_account_usage_lines(snapshot: Optional[AccountUsageSnapshot], *, mark
         else:
             remaining = max(0, round(100 - float(window.used_percent)))
             used = max(0, round(float(window.used_percent)))
-            base = f"{window.label}: {remaining}% remaining ({used}% used)"
+            base = f"{window.label}: {used}% used ({remaining}% remaining)"
         if window.reset_at:
             base += f" • resets {_format_reset(window.reset_at)}"
         elif window.detail:
@@ -542,6 +542,81 @@ def _fetch_codex_account_usage(
     )
 
 
+def _fetch_anthropic_usage_via_headers(token: str) -> Optional[AccountUsageSnapshot]:
+    """Derive account-limit windows from the unified rate-limit response headers.
+
+    The dedicated ``/api/oauth/usage`` endpoint requires the ``user:profile``
+    OAuth scope; inference-only tokens (e.g. ``ANTHROPIC_TOKEN``) get 403 there.
+    A normal ``/v1/messages`` call, however, returns the same 5h/weekly
+    utilisation in ``anthropic-ratelimit-unified-*`` headers, which is readable
+    within inference scope — so this is the fallback when the endpoint denies us.
+    """
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "anthropic-beta": "oauth-2025-04-20",
+        "anthropic-version": "2023-06-01",
+        "User-Agent": "claude-code/2.1.0",
+    }
+    body = {
+        "model": "claude-haiku-4-5-20251001",
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            response = client.post(
+                "https://api.anthropic.com/v1/messages", headers=headers, json=body
+            )
+            response.raise_for_status()
+    except Exception as exc:  # noqa: BLE001 — best-effort fallback, never fatal
+        logger.debug("Anthropic header-usage fallback failed: %s", exc)
+        return None
+
+    h = response.headers
+
+    def _window(prefix: str, label: str) -> Optional[AccountUsageWindow]:
+        raw = h.get(f"anthropic-ratelimit-unified-{prefix}-utilization")
+        if raw is None:
+            return None
+        try:
+            util = float(raw)
+        except (TypeError, ValueError):
+            return None
+        used = util * 100 if util <= 1 else util
+        reset_at: Optional[datetime] = None
+        reset_raw = h.get(f"anthropic-ratelimit-unified-{prefix}-reset")
+        try:
+            if reset_raw is not None:
+                reset_at = datetime.fromtimestamp(float(reset_raw), tz=timezone.utc)
+        except (TypeError, ValueError):
+            reset_at = None
+        return AccountUsageWindow(label=label, used_percent=used, reset_at=reset_at)
+
+    windows = [
+        w
+        for w in (
+            _window("5h", "Current session"),
+            _window("7d", "Current week"),
+        )
+        if w is not None
+    ]
+    if not windows:
+        return None
+
+    details: list[str] = []
+    overage = _window("overage", "Overage")
+    if overage is not None and overage.used_percent:
+        details.append(f"Overage: {round(float(overage.used_percent))}% used")
+    return AccountUsageSnapshot(
+        provider="anthropic",
+        source="ratelimit_headers",
+        fetched_at=_utc_now(),
+        windows=tuple(windows),
+        details=tuple(details),
+    )
+
+
 def _fetch_anthropic_account_usage() -> Optional[AccountUsageSnapshot]:
     token = (resolve_anthropic_token() or "").strip()
     if not token:
@@ -560,10 +635,21 @@ def _fetch_anthropic_account_usage() -> Optional[AccountUsageSnapshot]:
         "anthropic-beta": "oauth-2025-04-20",
         "User-Agent": "claude-code/2.1.0",
     }
-    with httpx.Client(timeout=15.0) as client:
-        response = client.get("https://api.anthropic.com/api/oauth/usage", headers=headers)
-        response.raise_for_status()
-    payload = response.json() or {}
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            response = client.get("https://api.anthropic.com/api/oauth/usage", headers=headers)
+            response.raise_for_status()
+        payload = response.json() or {}
+    except httpx.HTTPStatusError as exc:
+        # The dedicated usage endpoint needs the ``user:profile`` scope. Inference-
+        # only OAuth tokens get 401/403 here — fall back to the unified rate-limit
+        # headers from a normal inference call, which work within inference scope.
+        status = exc.response.status_code if exc.response is not None else None
+        if status in (401, 403):
+            fallback = _fetch_anthropic_usage_via_headers(token)
+            if fallback is not None:
+                return fallback
+        raise
     windows: list[AccountUsageWindow] = []
     mapping = (
         ("five_hour", "Current session"),

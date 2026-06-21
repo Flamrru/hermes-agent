@@ -247,6 +247,10 @@ the detailed chronology below, but do not duplicate it here.
     intentionally causes a one-time fresh CLI session for old contaminated
     bindings; normal follow-ups must still use resume/delta and preserve cache
     behavior afterward.
+    2026-06-21 fast-follow: also strip/stale hybrid Claude-Code wording such
+    as `Hermes reconnectet gerade`, `reconnecting`, and `Tools zurückholen`
+    when it is tied to ToolSearch/lazy tool discovery; those are not verified
+    Gateway lifecycle events.
   - Claude CLI usage normalization now handles `api_mode=claude_cli` before the
     generic Anthropic branch. Claude Code's `input_tokens` bucket stays the
     non-cache input count, while

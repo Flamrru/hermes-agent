@@ -130,8 +130,17 @@ _CLAUDE_CLI_VISIBLE_MCP_JSON_TOOL_RE = re.compile(
 )
 _CLAUDE_CLI_FALSE_RECONNECT_CLAUSE_RE = re.compile(
     r"(?:\s*(?:[-–—,;:])?\s*)?"
+    r"(?:"
     r"Hermes\s+verbindet\s+(?:gerade\s+|grad\s+)?neu"
-    r"\s*(?:[-–—,]\s*(?:ich\s+)?(?:hol(?:e)?|lade)\s+(?:mir\s+)?(?:die\s+)?Tools\.?)?",
+    r"\s*(?:[-–—,]\s*(?:ich\s+)?(?:hol(?:e)?|lade)\s+(?:mir\s+)?(?:die\s+)?Tools\.?)?"
+    r"|"
+    r"(?:Lass\s+mich\s+(?:kurz\s+)?(?:die\s+)?Tools\s+zurückholen\s*)?"
+    r"\(?Hermes\s+(?:reconnectet|reconnecting|reconnected)(?:\s+(?:gerade|grad))?\)?\.?"
+    r"|"
+    r"(?:The\s+)?Hermes\s+(?:skill\s+)?tools\s+(?:just\s+)?disconnected\s+mid-session\s+"
+    r"but\s+the\s+server\s+is\s+reconnecting\.?\s*Let\s+me\s+re-acquire\s+them"
+    r"(?:\s*[–—-]\s*[^\n.]*)?\.?"
+    r")",
     re.IGNORECASE,
 )
 _CLAUDE_CLI_FALSE_GATEWAY_RESTART_LINE_RE = re.compile(

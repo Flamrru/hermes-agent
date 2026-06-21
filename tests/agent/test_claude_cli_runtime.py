@@ -317,11 +317,12 @@ def test_runtime_strips_false_gateway_restart_status_from_prompt_stream_and_fina
     captured = {}
     leaked_history = (
         "Berechtigter Zweifel. Hermes verbindet gerade neu — ich hol mir die Tools.\n\n"
+        "Lass mich kurz die Tools zurückholen (Hermes reconnectet gerade).\n\n"
         "Warum dein Zweifel berechtigt war: der `process list` war leer, weil der "
         "Gateway-Neustart das Tracking gekappt hat."
     )
     leaked_stream = (
-        "Los geht's. Hermes verbindet grad neu, ich hol die Tools.\n\n"
+        "Los geht's. Lass mich kurz die Tools zurückholen (Hermes reconnectet gerade).\n\n"
         "Einziger Haken: die Auto-Benachrichtigung ist durch den Gateway-Neustart tot."
     )
     stdout = "\n".join(
@@ -355,8 +356,12 @@ def test_runtime_strips_false_gateway_restart_status_from_prompt_stream_and_fina
         )
 
     assert "Hermes verbindet" not in captured["input"]
+    assert "Hermes reconnectet" not in captured["input"]
+    assert "Tools zurückholen" not in captured["input"]
     assert "Gateway-Neustart" not in captured["input"]
     assert "Hermes verbindet" not in "".join(streamed)
+    assert "Hermes reconnectet" not in "".join(streamed)
+    assert "Tools zurückholen" not in "".join(streamed)
     assert "Gateway-Neustart" not in response.choices[0].message.content
     assert response.choices[0].message.content == "Los geht's."
 
