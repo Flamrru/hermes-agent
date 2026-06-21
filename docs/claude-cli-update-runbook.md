@@ -2432,3 +2432,112 @@ Post-preview rollout still required before declaring the update live:
    private HEAD, verify `install-stamp.json`, and launch it.
 5. Push only to `private` with force-with-lease after validation. Do not push
    to `origin`.
+
+## 2026-06-21 Final Rollout + 3-Commit Fast-Follow
+
+After the preview rollout, upstream advanced again by three commits:
+
+```text
+44d552ea5 Merge pull request #50115 from NousResearch/salvage/model-switch-preflight-warning
+1ca29723f fix(cli): log instead of swallow preflight-warning errors; consistent TUI warning field
+04730f32e fix(cli): warn when in-session model switch will preflight-compress
+```
+
+These commits only touched model-switch preflight warning surfaces
+(`cli.py`, `gateway/slash_commands.py`, `hermes_cli/context_switch_guard.py`,
+`tui_gateway/server.py`, tests, and user docs). They do not replace the private
+Claude CLI transport. The private branch was rebased again on top of
+`origin/main` `44d552ea5`.
+
+Runtime-validated code tip before this documentation-only record:
+
+```text
+825a442b2 Record 2026-06-21 rebase preview
+origin/main...HEAD at validation time: 0 behind, 79 ahead
+```
+
+Important rollout details:
+
+- Cleared only `~/.hermes/.update_check` after the fast-follow rebase because
+  Hermes' 6-hour update cache still reported the pre-rebase `3 commits behind`
+  value even though git was already `0 behind`. After cache removal,
+  `venv/bin/hermes --version` reported `Up to date`.
+- Rewrote and reloaded the launchd service definitions for both default and
+  `chief_of_staff`. The old service definitions used `.venv/bin/python`; the
+  refreshed definitions use `venv/bin/python` and Hermes now reports
+  `Service definition matches the current Hermes install`.
+- Keep both gateway LaunchAgents. The multibot setup intentionally has one
+  process per Hermes profile; do not delete `chief_of_staff`.
+
+Validation after the 3-commit fast-follow:
+
+```text
+py_compile: passed
+tests/agent/test_claude_cli_runtime.py: passed
+tests/gateway/test_reasoning_command.py: passed
+tests/hermes_cli/test_context_switch_guard.py: passed
+combined targeted pytest result: 90 passed, 2 warnings
+
+default gateway: running, service definition matches current install
+chief_of_staff gateway: running, service definition matches current install
+dashboard: running on 127.0.0.1:9119, gateway_state=running
+```
+
+Live/synthetic Telegram-shaped smokes after restart:
+
+```text
+UPDATE_20260621_FASTFOLLOW_DEFAULT_TOOL_01 OK
+  target telegram:990104350
+  session 20260607_231716_62305d1d
+  tools terminal, read_file
+
+UPDATE_20260621_FASTFOLLOW_DEFAULT_RESUME_02 OK
+  target telegram:990104350
+  same session 20260607_231716_62305d1d
+  cache_read 22913, cache_creation 191
+
+UPDATE_20260621_FASTFOLLOW_CHIEF_TOOL_01 OK
+  profile chief_of_staff
+  target telegram:990106733
+  session 20260619_123725_197823c2
+  tools terminal, read_file
+
+UPDATE_20260621_FASTFOLLOW_BROWSER_VISION_01 OK
+  target telegram:990104351
+  session 20260619_123751_4a377f4a
+  tools browser_navigate, browser_vision, write_file, read_file
+```
+
+Claude Code JSONL cache/poison audit:
+
+```text
+default first tool turn: cache_read 18542, cache_creation 2844,
+  miss reason tools_changed
+default final after tool result: cache_read 21760, cache_creation 225
+default resume: cache_read 22913, cache_creation 191
+chief first tool turn: cache_read 1258, cache_creation 14276,
+  miss reason tools_changed
+chief final after tool result: cache_read 15710, cache_creation 225
+browser/vision final: cache_read 20927, cache_creation 219
+
+No fresh JSONL matches for:
+  isCompactSummary
+  isVisibleInTranscriptOnly
+  function_results:
+  <invoke name=
+  Tool ran without output
+  Hermes reconnectet
+  Tools zurueckholen
+  reconnecting
+```
+
+Desktop rollout rule for this update:
+
+- Build and deploy the MacBook `/Applications/Hermes.app` from the final
+  private HEAD after this record is committed.
+- The installed MacBook
+  `/Applications/Hermes.app/Contents/Resources/install-stamp.json` must show
+  the current private branch and `dirty: false`.
+- If the Desktop says "Update is ready" immediately after a private update,
+  check `~/.hermes/.update_check` and the local git behind count before
+  assuming there is a real upstream update.
