@@ -2374,3 +2374,61 @@ Recent Claude JSONL poison check:
 MacBook Desktop must be rebuilt and redeployed from the final private HEAD that
 contains this record, because the first 2026-06-19 rollout stamp pointed at the
 pre-fast-follow commit.
+
+## 2026-06-21 Upstream Rebase Preview
+
+Upstream advanced from the 2026-06-19 fast-follow base to `origin/main`
+`7b9a0b315`, adding 288 upstream commits beyond the previous private branch.
+The private patch stack was rebased in a scratch worktree first:
+
+```text
+pre-rebase local tip: 06ad99dc9
+backup branch before dirty/local commit: backup/claude-cli-provider-before-update-20260621-125002
+backup branch after local usage/status hygiene commit: backup/claude-cli-provider-with-local-usage-hygiene-20260621-125002
+scratch branch: codex/claude-cli-provider-rebase-preview-20260621-125022
+preview tip after validation fixes: 6adebbb9f
+origin/main...preview after rebase: 0 behind, 78 ahead
+```
+
+Conflict/fix decisions:
+
+- `hermes_state.py`: kept upstream's shared `_insert_message_rows` flow and
+  retained private `message_platform_id_exists` for Claude-CLI shadow
+  tool-event dedupe/search audit.
+- `run_agent.py`: kept upstream/private `_session_source_for_agent` and added
+  private Claude-CLI shadow helpers in the same top-level helper area.
+- `gateway/run.py`: upstream introduced the profile-scoping
+  `_run_agent`/`_run_agent_inner` split while the private smoke/delivery path
+  already had `suppress_platform_delivery`. The preview now passes that flag
+  through both wrapper calls and into `_run_agent_inner`; otherwise local
+  `hermes gateway smoke` and delivery-suppressed diagnostics fail.
+- Desktop UI tests under Vitest 4 passed their assertions but leaked Thread
+  renders into jsdom teardown. Added explicit `cleanup()` to
+  `block-direction.test.tsx` and `user-message-edit.test.tsx`, matching the
+  existing pattern in other Thread tests.
+- `package-lock.json` was updated so the Desktop workspace lock entry matches
+  the rebased `apps/desktop/package.json` version `0.17.0`.
+
+Pre-rollout validation in scratch:
+
+```text
+py_compile critical Claude CLI/Gateway/runtime/state files: passed
+Claude CLI/Gateway/context/provider/title focus matrix: 709 passed, 2 warnings
+Tool/Cron/Kanban sweep: 550 passed, 1 skipped, 7 warnings
+Desktop typecheck: passed
+Desktop UI tests: 774 passed
+Desktop Electron/script tests: 204 passed, 1 skipped
+```
+
+Post-preview rollout still required before declaring the update live:
+
+1. Reset the real `codex/claude-cli-provider` checkout to the validated preview
+   tip.
+2. Restart default and `chief_of_staff` gateways plus the dashboard from the
+   matching checkout.
+3. Run synthetic/real Telegram-shaped smokes for default, chief, resume,
+   tools, browser/vision, and log/cache/JSONL poison checks.
+4. Build and deploy the MacBook `/Applications/Hermes.app` from the final
+   private HEAD, verify `install-stamp.json`, and launch it.
+5. Push only to `private` with force-with-lease after validation. Do not push
+   to `origin`.
