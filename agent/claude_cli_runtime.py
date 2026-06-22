@@ -29,6 +29,7 @@ from typing import Any, Iterable
 from urllib.parse import unquote, urlparse
 
 from hermes_constants import get_hermes_home
+from agent.model_metadata import estimate_messages_tokens_rough
 
 CLAUDE_CLI_RUNTIME = "claude-cli"
 CLAUDE_CLI_API_MODE = "claude_cli"
@@ -57,6 +58,9 @@ _DATA_IMAGE_PREFIX = "data:image/"
 _DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 _INTERNAL_TOOL_TEXT_LIMIT = 12000
 _INTERNAL_TOOL_ARGUMENTS_LIMIT = 4000
+_CLAUDE_CLI_JSONL_BYTES_PER_TOKEN_FLOOR = 16
+_CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES = 256 * 1024
+_CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS = 5.0
 _CLAUDE_CLI_1M_SUFFIX = "[1m]"
 _CLAUDE_CLI_1M_OPUS_PATTERN = re.compile(r"^claude-opus-4-(?:6|7|8)$", re.IGNORECASE)
 _CLAUDE_CLI_COMPACT_TEXT_PREFIX = (
@@ -197,6 +201,12 @@ _CLAUDE_CLI_FALSE_TOOL_DENIAL_PATTERNS = (
     re.compile(r"(?is)\bgenau\s+ein\s+Werkzeug\s+zur\s+Verf(?:ü|ue)gung\s*:\s*LSP\b"),
     re.compile(r"(?is)\bonly\s+Code-Intelligence\b.*\bLSP\b"),
 )
+_CLAUDE_CLI_CONTEXT_TOKENS_RE = re.compile(
+    r"\*\*Tokens:\*\*\s*"
+    r"(?P<used>[0-9]+(?:\.[0-9]+)?)\s*(?P<used_unit>[kKmM]?)\s*/\s*"
+    r"(?P<limit>[0-9]+(?:\.[0-9]+)?)\s*(?P<limit_unit>[kKmM]?)\s*"
+    r"\((?P<percent>[0-9]+(?:\.[0-9]+)?)%\)"
+)
 _CLAUDE_CLI_LOCAL_COMMAND_CAVEAT_TAG_RE = re.compile(
     r"\s*<local-command-caveat>.*?</local-command-caveat>\s*",
     re.DOTALL,
@@ -225,6 +235,26 @@ def _json_dumps_stable(value: Any) -> str:
 
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()
+
+
+def _claude_cli_context_number(value: str, unit: str) -> int:
+    multiplier = 1
+    if unit.lower() == "k":
+        multiplier = 1_000
+    elif unit.lower() == "m":
+        multiplier = 1_000_000
+    return int(float(value) * multiplier)
+
+
+def _parse_claude_cli_context_tokens(text: Any) -> tuple[int, int | None, float | None] | None:
+    value = str(text or "")
+    match = _CLAUDE_CLI_CONTEXT_TOKENS_RE.search(value)
+    if not match:
+        return None
+    used = _claude_cli_context_number(match.group("used"), match.group("used_unit") or "")
+    limit = _claude_cli_context_number(match.group("limit"), match.group("limit_unit") or "")
+    percent = float(match.group("percent"))
+    return used, limit, percent
 
 
 def _redact_runtime_text(value: str) -> str:
@@ -1444,17 +1474,35 @@ class ClaudeCliRuntime:
                 session_id,
                 self.session_key,
             )
-        usage = output.get("usage") if isinstance(output, dict) else {}
         response_jsonl_bytes, response_jsonl_mtime = self._session_jsonl_stats(session_id or "")
+        reported_context = self._session_reported_context_pressure_tokens(
+            session_id or "",
+            model=normalized_model,
+            session_jsonl_bytes=response_jsonl_bytes,
+        )
+        context_pressure_source = "claude_context" if reported_context else ""
+        context_pressure_tokens = reported_context
+        if not context_pressure_tokens:
+            context_pressure_tokens = self._session_jsonl_context_pressure_tokens(session_id or "")
+            context_pressure_source = "jsonl" if context_pressure_tokens else ""
+        usage = output.get("usage") if isinstance(output, dict) else {}
+        if isinstance(usage, dict) and context_pressure_tokens:
+            usage["context_pressure_tokens"] = context_pressure_tokens
+        elif isinstance(output, dict) and context_pressure_tokens:
+            output["usage"] = {"context_pressure_tokens": context_pressure_tokens}
+            usage = output["usage"]
         logger.info(
             "Claude CLI runtime response: session_id=%s prompt_tokens=%s "
             "completion_tokens=%s cached_tokens=%s cache_write_tokens=%s "
-            "session_jsonl_bytes=%s session_jsonl_mtime=%s session_stale=%s",
+            "context_pressure_tokens=%s context_pressure_source=%s session_jsonl_bytes=%s "
+            "session_jsonl_mtime=%s session_stale=%s",
             session_id or "",
             usage.get("prompt_tokens") if isinstance(usage, dict) else None,
             usage.get("completion_tokens") if isinstance(usage, dict) else None,
             usage.get("cached_tokens") if isinstance(usage, dict) else None,
             usage.get("cache_write_tokens") if isinstance(usage, dict) else None,
+            usage.get("context_pressure_tokens") if isinstance(usage, dict) else None,
+            context_pressure_source,
             response_jsonl_bytes,
             response_jsonl_mtime,
             session_has_stale_marker,
@@ -1498,6 +1546,154 @@ class ClaudeCliRuntime:
             return int(stat.st_size), int(stat.st_mtime)
         except Exception:
             return None, None
+
+    def _session_reported_context_pressure_tokens(
+        self,
+        session_id: str,
+        *,
+        model: str,
+        session_jsonl_bytes: int | None,
+    ) -> int | None:
+        if not self._context_probe_enabled():
+            return None
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None
+        min_bytes = self._context_probe_min_jsonl_bytes()
+        if session_jsonl_bytes is None or session_jsonl_bytes < min_bytes:
+            return None
+
+        command = self._build_context_probe_command(session_id=session_id, model=model)
+        output: dict[str, Any] = {}
+        probe_session_id = ""
+        try:
+            with _session_lock(session_id):
+                proc = self._run_subprocess(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=self.cwd,
+                    env=build_claude_cli_subprocess_env(),
+                    timeout=self._context_probe_timeout_seconds(),
+                    check=False,
+                )
+            output = self._parse_cli_output(
+                proc.stdout or "",
+                stream_callback=None,
+                tool_names=[],
+            )
+            probe_session_id = str(output.get("session_id") or "")
+            parsed = _parse_claude_cli_context_tokens(output.get("result"))
+            if not parsed:
+                detail = (proc.stderr or "").strip() or str(output.get("result") or "").strip()
+                logger.debug(
+                    "Claude CLI context probe returned no parseable usage: session_id=%s "
+                    "probe_session_id=%s returncode=%s detail=%s",
+                    session_id,
+                    probe_session_id,
+                    proc.returncode,
+                    _truncate_runtime_text(detail, 500),
+                )
+                return None
+            used_tokens, context_limit, percent = parsed
+            logger.info(
+                "Claude CLI context probe: session_id=%s probe_session_id=%s "
+                "tokens=%s context_limit=%s percent=%s jsonl_bytes=%s",
+                session_id,
+                probe_session_id,
+                used_tokens,
+                context_limit,
+                percent,
+                session_jsonl_bytes,
+            )
+            return used_tokens
+        except Exception as exc:
+            logger.debug("Claude CLI context probe failed for session_id=%s: %s", session_id, exc)
+            return None
+        finally:
+            if probe_session_id:
+                self._delete_session_jsonl(probe_session_id, keep_session_id=session_id)
+
+    def _context_probe_enabled(self) -> bool:
+        raw = os.getenv("HERMES_CLAUDE_CLI_CONTEXT_PROBE", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off", "disabled"}
+
+    def _context_probe_min_jsonl_bytes(self) -> int:
+        raw = os.getenv("HERMES_CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES", "").strip()
+        if raw:
+            try:
+                return max(0, int(raw))
+            except ValueError:
+                logger.debug("Ignoring invalid HERMES_CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES=%r", raw)
+        return _CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES
+
+    def _context_probe_timeout_seconds(self) -> float:
+        raw = os.getenv("HERMES_CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS", "").strip()
+        if raw:
+            try:
+                return max(0.5, float(raw))
+            except ValueError:
+                logger.debug("Ignoring invalid HERMES_CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS=%r", raw)
+        return _CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS
+
+    def _session_jsonl_context_pressure_tokens(self, session_id: str) -> int | None:
+        path = self._session_jsonl_path(session_id)
+        if path is None:
+            return None
+        try:
+            stat = path.stat()
+            byte_floor = (
+                int(stat.st_size) + _CLAUDE_CLI_JSONL_BYTES_PER_TOKEN_FLOOR - 1
+            ) // _CLAUDE_CLI_JSONL_BYTES_PER_TOKEN_FLOOR
+        except Exception:
+            byte_floor = 0
+
+        messages: list[dict[str, Any]] = []
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    try:
+                        event = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    event_type = str(event.get("type") or "").strip().lower()
+                    if event_type not in {"user", "assistant"}:
+                        continue
+                    if _is_internal_claude_cli_transcript_event(event):
+                        continue
+                    message = event.get("message")
+                    if not isinstance(message, dict):
+                        continue
+                    content = message.get("content")
+                    if content in (None, "", []):
+                        continue
+                    role = str(message.get("role") or event_type).strip() or event_type
+                    messages.append({"role": role, "content": content})
+        except Exception:
+            return byte_floor or None
+
+        try:
+            structured_tokens = int(estimate_messages_tokens_rough(messages) or 0)
+        except Exception:
+            structured_tokens = 0
+        pressure_tokens = max(structured_tokens, byte_floor)
+        return pressure_tokens or None
+
+    def _delete_session_jsonl(self, session_id: str, *, keep_session_id: str = "") -> None:
+        session_id = str(session_id or "").strip()
+        keep_session_id = str(keep_session_id or "").strip()
+        if not session_id or session_id == keep_session_id:
+            return
+        path = self._session_jsonl_path(session_id)
+        if path is None or path.name != f"{session_id}.jsonl":
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            logger.debug("Could not delete Claude CLI probe transcript %s", path, exc_info=True)
 
     def _session_jsonl_path(self, session_id: str) -> Path | None:
         session_id = str(session_id or "").strip()
@@ -1599,7 +1795,14 @@ class ClaudeCliRuntime:
         }
 
     def _messages_hash(self, messages: list[dict[str, Any]]) -> str:
-        return _sha256_text(_json_dumps_stable(messages))
+        # Bind resume continuity to the transcript Claude CLI actually sees,
+        # not to Hermes/OpenAI wrapper metadata such as timestamps or message ids
+        # that are added when a gateway turn is reloaded from SessionDB.
+        prompt_text, input_format, _, _ = _prepare_claude_cli_input(messages, self.cwd)
+        return _sha256_text(_json_dumps_stable({
+            "input_format": input_format,
+            "prompt": prompt_text,
+        }))
 
     def _trim_resume_delta(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         trimmed = list(messages)
@@ -2240,6 +2443,46 @@ class ClaudeCliRuntime:
             command.append("-p")
         return command
 
+    def _build_context_probe_command(self, *, session_id: str, model: str) -> list[str]:
+        command = [self.command, *self.args]
+        for flag in (
+            "--output-format",
+            "--input-format",
+            "--tools",
+            "--mcp-config",
+            "--allowedTools",
+            "--allowed-tools",
+            "--disallowedTools",
+            "--disallowed-tools",
+            "--system-prompt",
+            "--append-system-prompt",
+            "--setting-sources",
+            "--session-id",
+            "--resume",
+            "--model",
+            "--max-turns",
+            "--effort",
+        ):
+            command = self._remove_flag_value(command, flag)
+        for flag in (
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--include-partial-messages",
+            "--fork-session",
+            "--bare",
+        ):
+            command = self._remove_flag(command, flag)
+        command = self._ensure_flag(command, "--bare")
+        command = self._ensure_flag(command, "--verbose")
+        command = self._ensure_flag_value(command, "--output-format", "stream-json")
+        command = self._ensure_flag_value(command, "--model", model)
+        command = self._ensure_flag_value(command, "--resume", session_id)
+        command = self._ensure_flag(command, "--fork-session")
+        if "-p" not in command and "--print" not in command:
+            command.append("-p")
+        command.append("/context")
+        return command
+
     def _tail_tool_progress(
         self,
         path: Path,
@@ -2330,6 +2573,9 @@ class ClaudeCliRuntime:
             return command
         command.extend([flag, value])
         return command
+
+    def _remove_flag(self, command: list[str], flag: str) -> list[str]:
+        return [item for item in command if item != flag and not item.startswith(f"{flag}=")]
 
     def _remove_flag_value(self, command: list[str], flag: str) -> list[str]:
         idx = 0
@@ -2581,10 +2827,12 @@ class ClaudeCliRuntime:
         completion_tokens = int(usage_raw.get("completion_tokens") or 0)
         cached_tokens = int(usage_raw.get("cached_tokens") or 0)
         cache_write_tokens = int(usage_raw.get("cache_write_tokens") or 0)
+        context_pressure_tokens = int(usage_raw.get("context_pressure_tokens") or 0)
         usage = SimpleNamespace(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
+            context_pressure_tokens=context_pressure_tokens,
             prompt_tokens_details=SimpleNamespace(
                 cached_tokens=cached_tokens,
                 cache_write_tokens=cache_write_tokens,

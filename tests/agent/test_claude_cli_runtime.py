@@ -13,6 +13,7 @@ import pytest
 from agent.claude_cli_client import ClaudeCLIClient, _normalize_claude_cli_model
 from agent.claude_cli_runtime import (
     _RUNTIME_CONTRACT_VERSION,
+    _parse_claude_cli_context_tokens,
     ClaudeCliRuntime,
     build_claude_cli_subprocess_env,
     _resolve_max_turns_arg,
@@ -39,6 +40,14 @@ def test_claude_cli_unconfigured_timeout_has_no_hard_process_cap():
     assert _timeout_seconds(None) is None
     assert _timeout_seconds(object()) is None
     assert _timeout_seconds(42) == 42.0
+
+
+def test_parse_claude_cli_context_tokens():
+    parsed = _parse_claude_cli_context_tokens("**Tokens:** 415.3k / 1m (42%)")
+    assert parsed == (415_300, 1_000_000, 42.0)
+
+    parsed = _parse_claude_cli_context_tokens("**Tokens:** 1.4k / 200k (1%)")
+    assert parsed == (1_400, 200_000, 1.0)
 
 
 def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
@@ -1265,6 +1274,150 @@ def test_runtime_logs_resume_audit_fields(tmp_path, monkeypatch, caplog):
     assert "session_jsonl_bytes=18" in caplog.text
 
 
+def test_runtime_exposes_session_jsonl_context_pressure_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    transcript = [
+        {
+            "type": "user",
+            "sessionId": "sess-pressure",
+            "message": {"role": "user", "content": "u" * 1200},
+        },
+        {
+            "type": "assistant",
+            "sessionId": "sess-pressure",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "a" * 1200}],
+            },
+        },
+    ]
+    (claude_session_dir / "sess-pressure.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in transcript) + "\n",
+        encoding="utf-8",
+    )
+
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '{"type":"result","result":"ok","session_id":"sess-pressure",'
+                '"usage":{"input_tokens":10,"output_tokens":4}}\n'
+            ),
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+        session_id="hermes-1",
+    )
+
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
+
+    assert response.usage.prompt_tokens == 10
+    assert response.usage.context_pressure_tokens >= 600
+
+
+def test_context_probe_command_is_forked_bare_and_keeps_slash_commands(tmp_path):
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[
+            "--disable-slash-commands",
+            "--tools",
+            "ToolSearch",
+            "--mcp-config",
+            "mcp.json",
+            "--strict-mcp-config",
+        ],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+    )
+
+    cmd = runtime._build_context_probe_command(
+        session_id="sess-context",
+        model="claude-opus-4-8[1m]",
+    )
+
+    assert "--bare" in cmd
+    assert "--fork-session" in cmd
+    assert "--verbose" in cmd
+    assert cmd[cmd.index("--output-format") + 1] == "stream-json"
+    assert cmd[cmd.index("--resume") + 1] == "sess-context"
+    assert cmd[cmd.index("--model") + 1] == "claude-opus-4-8[1m]"
+    assert "--disable-slash-commands" not in cmd
+    assert "--tools" not in cmd
+    assert "--mcp-config" not in cmd
+    assert "--strict-mcp-config" not in cmd
+    assert cmd[-1] == "/context"
+
+
+def test_runtime_prefers_forked_context_probe_for_pressure_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES", "1")
+    claude_session_dir = tmp_path / "user-home" / ".claude" / "projects" / "-tmp-project"
+    claude_session_dir.mkdir(parents=True)
+    main_jsonl = claude_session_dir / "sess-context.jsonl"
+    main_jsonl.write_text(
+        json.dumps({
+            "type": "user",
+            "sessionId": "sess-context",
+            "message": {"role": "user", "content": "x" * 4096},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    fork_jsonl = claude_session_dir / "fork-context.jsonl"
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if "/context" in cmd:
+            fork_jsonl.write_text('{"type":"user"}\n', encoding="utf-8")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    '{"type":"result","result":"## Context Usage\\n\\n'
+                    '**Tokens:** 415.3k / 1m (42%)\\n",'
+                    '"session_id":"fork-context","usage":{"input_tokens":0,"output_tokens":0}}\n'
+                ),
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '{"type":"result","result":"ok","session_id":"sess-context",'
+                '"usage":{"input_tokens":10,"output_tokens":4}}\n'
+            ),
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+        session_id="hermes-1",
+    )
+
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        response = runtime.complete(model="sonnet", messages=[{"role": "user", "content": "hello"}], tools=[])
+
+    assert response.usage.context_pressure_tokens == 415_300
+    assert len(calls) == 2
+    assert "/context" in calls[1]
+    assert "--bare" in calls[1]
+    assert "--fork-session" in calls[1]
+    assert "--disable-slash-commands" not in calls[1]
+    assert main_jsonl.exists()
+    assert not fork_jsonl.exists()
+
+
 def test_runtime_resumes_with_delta_prompt(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     calls = []
@@ -1299,6 +1452,54 @@ def test_runtime_resumes_with_delta_prompt(tmp_path, monkeypatch):
     assert "second" in second_prompt
     assert "stable system" not in second_prompt
     assert "ok 1" not in second_prompt
+
+
+def test_runtime_prefix_hash_ignores_replayed_gateway_metadata(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f'{{"type":"result","result":"ok {len(calls)}","session_id":"sess-1"}}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = [
+        {"role": "system", "content": "stable system"},
+        {
+            "role": "user",
+            "content": "first",
+            "timestamp": 1782077739.0,
+            "message_id": "telegram:990107201:1",
+        },
+        {"role": "assistant", "content": "ok 1", "timestamp": 1782077740.0},
+        {"role": "user", "content": "second"},
+    ]
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="sonnet", messages=first_messages, tools=[])
+            runtime.complete(model="sonnet", messages=second_messages, tools=[])
+
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-1"
+    assert "second" in calls[1]["input"]
+    assert "stable system" not in calls[1]["input"]
+    assert "ok 1" not in calls[1]["input"]
+    resume_logs = [
+        record.message
+        for record in caplog.records
+        if "Claude CLI runtime request" in record.message and "mode=resume" in record.message
+    ]
+    assert resume_logs
+    assert "prefix_changed=False" in resume_logs[-1]
+    assert "context_changed=False" in resume_logs[-1]
 
 
 def test_runtime_contract_change_starts_fresh_session(tmp_path, monkeypatch):

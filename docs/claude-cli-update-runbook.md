@@ -661,8 +661,8 @@ than a cheap but unproven patch. Minimum matrix:
   skill.
 - Browser/vision when touched: browser navigation and, if image/vision changed,
   `cli_images=1` or direct multimodal image evidence with small prompt chars.
-- Context/cache: inspect `cached_tokens` / `cache_write_tokens`, not just final
-  text.
+- Context/cache: inspect `cached_tokens` / `cache_write_tokens` and
+  `context_pressure_tokens` / `context_pressure_source`, not just final text.
 - Memory/background review when touched: prove the native nudge/review path is
   scheduled/completed, or clearly document why it no-oped.
 - JSONL audit: confirm structured `mcp__hermes__...` tool calls, no native bad
@@ -899,7 +899,7 @@ git push origin codex/claude-cli-provider
 Useful log patterns:
 
 ```bash
-rg -n "Claude CLI runtime request|Claude CLI runtime response|mode=|delta_messages|cli_images|fresh_reason|cache_write_tokens|cached_tokens" ~/.hermes/logs/agent.log | tail -n 120
+rg -n "Claude CLI runtime request|Claude CLI runtime response|mode=|delta_messages|cli_images|fresh_reason|cache_write_tokens|cached_tokens|context_pressure_tokens|context_pressure_source" ~/.hermes/logs/agent.log | tail -n 120
 ```
 
 Healthy signs:
@@ -912,6 +912,24 @@ Healthy signs:
 - `/reasoning xhigh`: accepted as compatibility alias and also logs `cli_effort=max`.
 - Large cached token counts are okay when cache is being reused.
 - Large `cache_write_tokens` can happen on fresh sessions or big tasks, but should not happen every small follow-up.
+- Claude CLI context pressure is tracked separately from billing/cache usage.
+  For JSONL files at or above `HERMES_CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES`
+  (default 256 KiB), Hermes probes Claude Code with `/context` on a forked
+  session and logs `context_pressure_source=claude_context`. Smaller sessions
+  use the structured JSONL estimate and log `context_pressure_source=jsonl`.
+- The `/context` probe must not mutate the original Claude Code session JSONL;
+  fork JSONL files are deleted after parsing. Controls:
+  `HERMES_CLAUDE_CLI_CONTEXT_PROBE=0` disables it,
+  `HERMES_CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS` sets the timeout.
+- `context_pressure_tokens` feeds Hermes compression/context tracking for
+  `api_mode=claude_cli`; it must not be treated as billable prompt tokens and
+  must not disable Claude Code cache benefits.
+- `prefix_changed=False` on normal follow-ups means the Claude-CLI prompt
+  fingerprint for the already-sent prefix matches. The fingerprint is based on
+  the normalized Claude-CLI prompt text, not transient Hermes DB metadata such
+  as timestamps or platform message ids. Existing old-format bindings may show
+  one transitional `prefix_changed=True`; after one successful turn the binding
+  is rewritten in the current format.
 
 Bad signs:
 
@@ -2541,3 +2559,40 @@ Desktop rollout rule for this update:
 - If the Desktop says "Update is ready" immediately after a private update,
   check `~/.hermes/.update_check` and the local git behind count before
   assuming there is a real upstream update.
+
+## 2026-06-22 Claude CLI Context Pressure + Prefix Fingerprint Follow-Up
+
+Implementation parity notes:
+
+- Claude CLI runtime now emits `context_pressure_tokens` separately from
+  billing/cache prompt usage. Large Claude JSONL sessions are probed with
+  `/context` via `--fork-session`; small sessions fall back to structured JSONL
+  pressure estimation. This protects compression timing without treating Claude
+  Code cache/internal resume traffic as billable context.
+- Claude CLI resume prefix matching now fingerprints the normalized Claude-CLI
+  prompt text for the already-sent prefix instead of raw Hermes/OpenAI message
+  dicts. This ignores replay-only metadata like `timestamp` and platform
+  `message_id`, while still keeping the separate context hash for model, system,
+  tools, command, args, and cwd.
+
+Validation:
+
+```text
+tests/agent/test_claude_cli_runtime.py: 73 passed
+tests/run_agent/test_context_token_tracking.py tests/agent/test_usage_pricing.py: 20 passed
+py_compile agent/claude_cli_runtime.py: passed
+git diff --check: passed
+
+default gateway: running after restart
+chief_of_staff gateway: running after restart
+
+Synthetic Telegram-shaped smoke:
+  target telegram:990107202
+  session 20260622_100452_4fc3f63d
+  first turn tools: terminal, write_file, read_file, search_files
+  follow-up: same Hermes session
+  runtime request: mode=resume, delta_messages=1,
+    context_changed=False, prefix_changed=False, context_part_changes=none
+  JSONL audit: only ToolSearch plus mcp__hermes__... tools;
+    no <invoke>, function_results, visible_tool_poison, or compact markers
+```

@@ -155,3 +155,33 @@ def test_claude_cli_cache_read_uses_transcript_estimate_for_context(monkeypatch)
     assert agent.session_cache_read_tokens == 2_058_463
     assert agent.session_cache_write_tokens == 25_577
     assert agent.context_compressor.last_prompt_tokens == 144_669
+
+
+def test_claude_cli_resume_pressure_uses_jsonl_estimate_for_context(monkeypatch):
+    resp = lambda: SimpleNamespace(
+        choices=[SimpleNamespace(index=0, message=SimpleNamespace(
+            role="assistant", content="ok", tool_calls=None, reasoning_content=None,
+        ), finish_reason="stop")],
+        usage=SimpleNamespace(
+            prompt_tokens=40,
+            completion_tokens=100,
+            total_tokens=140,
+            context_pressure_tokens=301_000,
+            prompt_tokens_details=SimpleNamespace(
+                cached_tokens=2_058_463,
+                cache_write_tokens=25_577,
+            ),
+        ),
+        model="claude-opus-4-8",
+    )
+    monkeypatch.setattr(
+        "agent.conversation_loop.estimate_messages_tokens_rough",
+        lambda messages: 144_669,
+    )
+    agent = _make_agent(monkeypatch, "claude_cli", "anthropic", resp)
+    agent.run_conversation("hi")
+
+    assert agent.session_prompt_tokens == 2_084_080
+    assert agent.session_cache_read_tokens == 2_058_463
+    assert agent.session_cache_write_tokens == 25_577
+    assert agent.context_compressor.last_prompt_tokens == 301_000

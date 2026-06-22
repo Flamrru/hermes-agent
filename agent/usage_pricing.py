@@ -34,6 +34,7 @@ class CanonicalUsage:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     reasoning_tokens: int = 0
+    context_pressure_tokens: int = 0
     request_count: int = 1
     raw_usage: Optional[dict[str, Any]] = None
 
@@ -60,6 +61,7 @@ class CanonicalUsage:
             cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
             cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
+            context_pressure_tokens=self.context_pressure_tokens + other.context_pressure_tokens,
             request_count=self.request_count + other.request_count,
             raw_usage=None,
         )
@@ -915,6 +917,7 @@ def normalize_usage(
             reasoning_tokens = _to_int(
                 getattr(completion_details, "reasoning_tokens", 0)
             )
+    context_pressure_tokens = _to_int(getattr(response_usage, "context_pressure_tokens", 0))
 
     return CanonicalUsage(
         input_tokens=input_tokens,
@@ -922,6 +925,7 @@ def normalize_usage(
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
         reasoning_tokens=reasoning_tokens,
+        context_pressure_tokens=context_pressure_tokens,
     )
 
 

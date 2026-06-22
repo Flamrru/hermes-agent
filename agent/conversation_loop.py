@@ -149,6 +149,14 @@ def _context_prompt_tokens_for_tracking(
     prompt_tokens = int(getattr(canonical_usage, "prompt_tokens", 0) or 0)
     mode = str(getattr(agent, "api_mode", "") or "").strip().lower()
     cache_read = int(getattr(canonical_usage, "cache_read_tokens", 0) or 0)
+    context_pressure = int(getattr(canonical_usage, "context_pressure_tokens", 0) or 0)
+    if mode == "claude_cli" and context_pressure > 0:
+        try:
+            rough_tokens = int(estimate_messages_tokens_rough(messages) or 0)
+        except Exception:
+            rough_tokens = 0
+        non_cache_prompt = max(0, prompt_tokens - cache_read)
+        return max(context_pressure, rough_tokens, non_cache_prompt)
     if mode != "claude_cli" or cache_read <= 0:
         return prompt_tokens
     try:
