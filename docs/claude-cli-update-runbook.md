@@ -2596,3 +2596,142 @@ Synthetic Telegram-shaped smoke:
   JSONL audit: only ToolSearch plus mcp__hermes__... tools;
     no <invoke>, function_results, visible_tool_poison, or compact markers
 ```
+
+## 2026-06-22 Upstream Rebase Rollout
+
+Rebased `codex/claude-cli-provider` onto upstream `origin/main` at
+`75a70d98f` (`feat(relay): forward a stable instance id at self-provision`).
+Before rebasing, the dirty Claude CLI context-pressure follow-up was validated,
+committed as `451930524` locally, pushed to the private remote, and then carried
+through the rebase as `7bcc52936`. The validated code head before this record
+was `ff5470902`.
+
+Backup and scratch process:
+
+```text
+backup branch: backup/claude-cli-provider-before-update-20260622-133942
+scratch worktree: /tmp/hermes-rebase-preview-20260622-133954
+scratch branch: codex/claude-cli-provider-rebase-preview-20260622-133954
+```
+
+Conflict decisions to preserve next time:
+
+- `claude-cli` remains the protected private runtime. Do not remove it when
+  upstream reshuffles runtime/provider helpers.
+- Do not restore removed upstream `google-gemini-cli` paths just because old
+  private conflict sides mention them; keep upstream removals unless the user
+  asks for that runtime back.
+- `hermes_cli/runtime_provider.py` must keep Claude CLI normalized as
+  `provider=anthropic`, `api_mode=claude_cli`, `runtime=claude-cli`, so Hermes
+  still sees Anthropic semantics while execution goes through Claude Code CLI.
+- Telegram text injection should use upstream's central
+  `_TEXT_INJECT_EXTENSIONS` path, which already includes HTML. Do not regress to
+  private hardcoded extension sets.
+- `hermes_cli/kanban_db.py` keeps the private gated skill-load behavior for
+  `kanban-worker` and `multi-host-discovery`, using
+  `_skill_available_at_home`, so profile-isolated workers only load resolvable
+  skills.
+
+Validation after rebase:
+
+```text
+git diff --check: passed
+py_compile critical Claude/gateway files: passed
+Claude CLI/provider focus matrix: 282 passed
+Tool/Cron/Kanban sweep: 532 passed, 1 skipped
+Gateway/Run-Agent/Compaction batch: 898 passed
+
+After upstream fast-follow to 75a70d98f:
+  Claude CLI/provider + relay focus matrix: 300 passed
+  npm --workspace apps/desktop run typecheck: passed
+  npm --workspace apps/desktop run test:ui: 795 passed
+  node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs:
+    238 passed, 1 skipped
+```
+
+Desktop note:
+
+- Upstream changed the composer attachment test surface to
+  `data-slot="composer-attachments"`. The component was left unchanged; only
+  the private test was adjusted in `ff5470902`.
+
+Gateway restart and live-shaped smoke results:
+
+```text
+default gateway: running, service definition matches current install
+chief_of_staff gateway: running, service definition matches current install
+dashboard: running on 127.0.0.1:9119, version 0.17.0
+
+UPDATE_20260622_REBASE_DEFAULT_TOOL_01 OK
+  target telegram:990108220
+  session 20260622_135159_1692f4a3
+  tools terminal, write_file, read_file, search_files
+
+UPDATE_20260622_REBASE_DEFAULT_RESUME_02 OK
+  target telegram:990108220
+  session 20260622_135159_1692f4a3
+  same Hermes session, marker recalled
+
+UPDATE_20260622_REBASE_CHIEF_TOOL_01 OK
+  target telegram:990108221
+  session 20260622_135244_cd96efd0
+  tools terminal, read_file
+
+UPDATE_20260622_REBASE_BROWSER_VISION_01 OK
+  target telegram:990108222
+  session 20260622_135317_5780e042
+  tools browser_navigate, browser_vision, write_file, read_file
+```
+
+Claude CLI cache/context audit:
+
+```text
+default first turn:
+  model claude-opus-4-8[1m], tools 31, mode=fresh
+  prompt_tokens 641, completion_tokens 847
+  cached_tokens 96486, cache_write_tokens 44781
+  context_pressure_tokens 1386, context_pressure_source jsonl
+
+default resume:
+  mode=resume, delta_messages=1
+  context_changed=False, prefix_changed=False, context_part_changes=none
+  prompt_tokens 285, completion_tokens 237
+  cached_tokens 12439, cache_write_tokens 13695
+  context_pressure_tokens 2221, context_pressure_source jsonl
+
+chief first turn:
+  model claude-opus-4-8[1m], tools 31, mode=fresh
+  prompt_tokens 639, completion_tokens 778
+  cached_tokens 75641, cache_write_tokens 48573
+  context_pressure_tokens 1290, context_pressure_source jsonl
+
+browser vision auxiliary:
+  task_id=auxiliary:vision, tools=0, cli_images=1
+  prompt_tokens 2, completion_tokens 27
+  cache_write_tokens 3498, context_pressure_tokens 2784
+
+browser final:
+  cached_tokens 154009, cache_write_tokens 7570
+  context_pressure_tokens 1859
+
+No fresh JSONL matches for:
+  isCompactSummary
+  isVisibleInTranscriptOnly
+  function_results:
+  <invoke name=
+  Tool ran without output
+  Hermes reconnectet
+  Tools zurueckholen
+  reconnecting
+```
+
+Rollout requirements still apply:
+
+- Push only to `private` with `--force-with-lease` after this record and the
+  MacBook Desktop deploy are complete. Never push this private branch to
+  upstream `origin`.
+- Clear `~/.hermes/.update_check` after the final rebase; `hermes --version`
+  should report `Up to date`.
+- Build and deploy the MacBook `/Applications/Hermes.app` from the final
+  private HEAD that includes this record. The installed
+  `install-stamp.json` must match that final commit and show `dirty: false`.
