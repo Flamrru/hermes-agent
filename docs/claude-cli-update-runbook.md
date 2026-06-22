@@ -2735,3 +2735,42 @@ Rollout requirements still apply:
 - Build and deploy the MacBook `/Applications/Hermes.app` from the final
   private HEAD that includes this record. The installed
   `install-stamp.json` must match that final commit and show `dirty: false`.
+
+## 2026-06-22 Fast-Follow: Output Token Reservation
+
+Immediately before the private push, upstream advanced from `75a70d98f` to
+`a904ff172` with `fix(compress): reserve output tokens in the compaction
+threshold`. This is relevant to the Claude CLI work because it improves
+Hermes-native compression timing: the compaction threshold is now based on the
+effective input budget after reserving `max_tokens` for provider output. That
+reduces the chance that a long Opus/large-output session hits the provider
+limit before Hermes compacts.
+
+Rebase result:
+
+```text
+upstream head after fast-follow: a904ff172
+validated private head before this record: 3bc71f115
+origin/main...HEAD after rebase: 0 83
+conflicts: none
+```
+
+Validation:
+
+```text
+git diff --check: passed
+py_compile agent/context_compressor.py agent/agent_init.py
+  agent/claude_cli_runtime.py agent/conversation_loop.py: passed
+tests/agent/test_context_compressor.py
+tests/run_agent/test_context_token_tracking.py
+tests/agent/test_claude_cli_runtime.py
+tests/hermes_cli/test_claude_cli_runtime_provider.py:
+  200 passed, 3 warnings
+```
+
+Rollout note:
+
+- The MacBook Desktop app was already deployed once from `ab1ff9edd`, but this
+  fast-follow changes the final commit. Rebuild and redeploy the MacBook app
+  again from the post-record private HEAD, then verify `install-stamp.json`
+  matches the final commit and `dirty: false`.
