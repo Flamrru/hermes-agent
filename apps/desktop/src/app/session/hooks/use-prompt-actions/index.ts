@@ -84,18 +84,20 @@ export async function uploadComposerAttachment(
     let result: ImageAttachResponse
 
     if (remote) {
-      let payload: Awaited<ReturnType<typeof readImageForRemoteAttach>>
+      let payload: Awaited<ReturnType<typeof readImageForRemoteAttach>> = attachment.previewUrl?.startsWith(
+        'data:image/'
+      )
+        ? {
+            contentBase64: base64FromDataUrl(attachment.previewUrl),
+            filename: imageFilenameFromPath(path || label)
+          }
+        : null
 
-      try {
-        payload = path ? await readImageForRemoteAttach(path) : null
-      } catch (err) {
-        throw friendlyRemoteAttachError(err, label)
-      }
-
-      if (!payload && attachment.previewUrl?.startsWith('data:image/')) {
-        payload = {
-          contentBase64: base64FromDataUrl(attachment.previewUrl),
-          filename: imageFilenameFromPath(path || label)
+      if (!payload) {
+        try {
+          payload = path ? await readImageForRemoteAttach(path) : null
+        } catch (err) {
+          throw friendlyRemoteAttachError(err, label)
         }
       }
 

@@ -902,6 +902,51 @@ describe('usePromptActions file attachment sync', () => {
     })
   })
 
+  it('uses image preview bytes for remote clipboard images whose path is already on the gateway', async () => {
+    $connection.set({ mode: 'remote' } as never)
+    const readFileDataUrl = vi.fn(async () => {
+      throw new Error('MacBook cannot read gateway path')
+    })
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: { readFileDataUrl }
+    })
+
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+      if (method === 'image.attach_bytes') {
+        return {
+          attached: true,
+          path: '/Users/dio/.hermes/images/attached_clip.png'
+        } as never
+      }
+      return {} as never
+    })
+
+    const clipboardImage: ComposerAttachment = {
+      id: 'image:clip',
+      kind: 'image',
+      label: 'upload_clip.png',
+      path: '/Users/dio/.hermes/images/upload_clip.png',
+      previewUrl: 'data:image/png;base64,aW1n'
+    }
+
+    let handle: HarnessHandle | null = null
+    render(<Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />)
+
+    const ok = await handle!.submitText('what is this?', { attachments: [clipboardImage] })
+
+    expect(ok).toBe(true)
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+    expect(calls.map(c => c.method)).toEqual(['image.attach_bytes', 'prompt.submit'])
+    expect(calls[0]?.params).toMatchObject({
+      session_id: RUNTIME_SESSION_ID,
+      content_base64: 'aW1n',
+      filename: 'upload_clip.png'
+    })
+  })
+
   it('passes a path-less @file: ref straight through (no path = nothing to upload)', async () => {
     // Submit-layer contract: only attachments that carry a `path` are upload
     // candidates. A path-less ref (an @-mention/context ref or pasted text)
