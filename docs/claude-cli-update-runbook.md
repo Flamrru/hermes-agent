@@ -2858,3 +2858,65 @@ Validation required for future edits:
   count stays stable across image/text turns, `vision_analyze` is not called for
   current attached images, and no visible reconnect/tool reconnection text
   leaks.
+
+## 2026-06-25 Upstream Rebase
+
+Rebase scope:
+
+```text
+upstream head: e62afaca6
+old private head / backup: 26c7bb171
+scratch branch: codex/claude-cli-provider-rebase-preview-20260625-115210
+backup branch: backup/claude-cli-provider-before-update-20260625-115210
+rebased head before this runbook record: 8698d712d
+origin/main...HEAD after rebase: 0 87
+```
+
+Conflicts resolved:
+
+- `tools/file_tools.py`: kept upstream/profile-correct tilde expansion and
+  preserved the private macOS temp allowlist for Hermes-generated temp files.
+- `tests/run_agent/test_run_agent.py`: combined upstream `MemoryManager`
+  imports with the private Claude CLI Hermes identity bridge constants.
+- `tui_gateway/server.py`: preserved upstream targeted `save_config_value()`
+  writes and kept Claude CLI model switches normalized as
+  `provider=anthropic`, `runtime=claude-cli`, `api_mode=claude_cli`; stale
+  `base_url` is still cleared outside Claude CLI mode.
+- `tools/delegate_tool.py`: kept upstream dynamic blocked-tool derivation and
+  preserved explicit blocks for `browser_delegate`, `clarify`, and `memory`.
+
+Rebase validation fixes:
+
+- `tests/agent/test_auxiliary_client.py` now isolates aux tests from the live
+  `~/.hermes/config.yaml` Claude CLI main runtime. Production behavior is
+  unchanged: real aux calls still route through Claude CLI when the live main
+  runtime is Anthropic + `api_mode=claude_cli`.
+- `tests/test_tui_gateway_server.py` expects `browser_delegate` to be
+  auto-recovered alongside `kanban` and `memory`, matching the current
+  platform toolset behavior.
+- `_persist_model_switch()` tolerates legacy/mock result objects without
+  `api_mode` or `base_url` while preserving Claude CLI runtime normalization.
+
+Validation:
+
+```text
+git diff --check: passed
+py_compile chat/context/claude_cli/gateway/tui/file/delegate files: passed
+Claude CLI focus matrix: 104 passed, 2 warnings
+MCP/File/Gateway smoke matrix: 167 passed, 2 warnings
+TUI/Provider/runtime matrix: 632 passed, 3 warnings
+Run-agent/context/aux/compressor/vision matrix: 773 passed, 3 warnings
+```
+
+Rollout requirements:
+
+- Push only `codex/claude-cli-provider` to `private` with `--force-with-lease`.
+  Never push this private branch to upstream `origin`.
+- Restart all configured Gateway profiles, including both `default` and
+  `chief_of_staff`; multibot profile processes are intentional Hermes
+  architecture and must not be deleted to "deduplicate" them.
+- Run real Telegram smoke turns after restart: default text, default tool/image
+  turn, resume check, and chief-of-staff text/tool smoke.
+- Rebuild and deploy the MacBook Desktop app from the final private HEAD that
+  includes this record. Verify the installed `install-stamp.json` matches that
+  commit and `dirty: false`.
