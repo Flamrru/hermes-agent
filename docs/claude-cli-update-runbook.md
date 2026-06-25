@@ -2908,6 +2908,25 @@ TUI/Provider/runtime matrix: 632 passed, 3 warnings
 Run-agent/context/aux/compressor/vision matrix: 773 passed, 3 warnings
 ```
 
+Desktop fast-follow before MacBook deploy:
+
+- The first full Desktop UI sweep after the rebase failed in four renderer test
+  files because `thread-timeline.tsx` assumed `CSS.escape()` existed in jsdom.
+  Added a small selector-escape fallback so runtime browsers still use native
+  `CSS.escape()` while tests/nonstandard environments do not crash.
+- The preview registry now removes `hermes.desktop.sessionPreviews.v1` when the
+  registry is empty instead of persisting `{}`. This matches the intended "no
+  preview record" state and fixed the preview-routing regression.
+- Desktop validation after the fast-follow:
+
+```text
+npm --workspace apps/desktop run --silent typecheck: passed
+targeted failed UI files: 21 passed
+npm --workspace apps/desktop run --silent test:ui: 112 files, 869 tests passed
+node --test apps/desktop/electron/*.test.cjs apps/desktop/scripts/*.test.cjs:
+  263 passed, 1 skipped
+```
+
 Rollout requirements:
 
 - Push only `codex/claude-cli-provider` to `private` with `--force-with-lease`.
