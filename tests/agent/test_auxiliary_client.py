@@ -71,6 +71,9 @@ def _clean_env(monkeypatch):
         "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(aux, "_read_main_provider", lambda: "")
+    monkeypatch.setattr(aux, "_read_main_model", lambda: "")
+    monkeypatch.setattr(aux, "_read_main_api_mode", lambda: "")
     yield
     aux.clear_runtime_main()
     aux._reset_aux_unhealthy_cache()
@@ -4824,8 +4827,8 @@ class TestBuildCallKwargsToolDedup:
 
 
 @pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    """Strip provider env vars so each test starts clean."""
+def _clean_nvidia_env(monkeypatch):
+    """Strip NVIDIA provider env vars for the NVIDIA-specific tests below."""
     for key in (
         "OPENROUTER_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY",
         "NVIDIA_API_KEY", "NVIDIA_BASE_URL",

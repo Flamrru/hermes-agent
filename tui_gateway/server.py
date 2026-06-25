@@ -2875,8 +2875,10 @@ def _persist_model_switch(result) -> None:
     # `model_fallback`, etc. — when switching models from the TUI (#48305).
     from cli import save_config_value
 
+    api_mode = str(getattr(result, "api_mode", "") or "").strip().lower()
+    base_url = getattr(result, "base_url", None)
     save_config_value("model.default", result.new_model)
-    if result.api_mode == "claude_cli":
+    if api_mode == "claude_cli":
         save_config_value("model.provider", "anthropic")
         save_config_value("model.runtime", "claude-cli")
         save_config_value("model.api_mode", "claude_cli")
@@ -2884,8 +2886,8 @@ def _persist_model_switch(result) -> None:
         save_config_value("model.provider", result.target_provider)
         save_config_value("model.runtime", None)
         save_config_value("model.api_mode", None)
-    if result.base_url and result.api_mode != "claude_cli":
-        save_config_value("model.base_url", result.base_url)
+    if base_url and api_mode != "claude_cli":
+        save_config_value("model.base_url", base_url)
     else:
         # Clear any stale base_url when switching to a provider that doesn't use
         # one (e.g. custom endpoint -> native provider). Reads coalesce null to
