@@ -2920,3 +2920,65 @@ Rollout requirements:
 - Rebuild and deploy the MacBook Desktop app from the final private HEAD that
   includes this record. Verify the installed `install-stamp.json` matches that
   commit and `dirty: false`.
+
+Live rollout verification:
+
+```text
+default gateway PID after restart: 97341
+chief_of_staff gateway PID after restart: 97388
+hermes --version: upstream e62afaca, local a6037acb (+88 carried commits),
+  Up to date
+```
+
+Synthetic Telegram-shaped smokes through the running Gateway:
+
+```text
+CLI_UPDATE_SMOKE_20260625_01: OK
+  tools: terminal, write_file, read_file, search_files
+  first turn: mode=fresh, tools=30, cwd=/Users/dio/clawd
+  response: cached_tokens=84442, cache_write_tokens=53988,
+    context_pressure_tokens=2249, context_pressure_source=jsonl
+
+CLI_UPDATE_RESUME_20260625_01: OK
+  same session_id=20260625_121607_48138767
+  mode=resume, delta_messages=1, context_changed=False,
+    prefix_changed=False, prompt_chars=163
+  response: cached_tokens=40117, cache_write_tokens=25032,
+    context_pressure_tokens=3147, context_pressure_source=jsonl
+
+CLI_UPDATE_VISION_SMOKE_20260625_01: OK
+  tools: browser_navigate, browser_vision, write_file
+  main prompt_chars=347
+  vision auxiliary: input_format=stream-json, tools=0, cli_images=1,
+    prompt_chars=120
+  response: cached_tokens=157251, cache_write_tokens=8180,
+    context_pressure_tokens=2971
+  no fresh `data:image` prompt bloat found in logs
+
+CLI_UPDATE_NEW_SESSION_20260625_01: OK
+CLI_UPDATE_NEW_SESSION_RESUME_20260625_01: OK
+  after /new: first task mode=fresh, follow-up mode=resume,
+    delta_messages=1, context_changed=False, prefix_changed=False
+
+CLI_UPDATE_SKILLS_SMOKE_20260625_01: OK
+  tools: skills_list, skill_view
+  observed: 133 skills in 24 categories; skill_view(hermes-agent) loaded
+
+CHIEF_UPDATE_SMOKE_20260625_01: OK
+  profile: chief_of_staff
+  tools: terminal, write_file, read_file
+  separate profile state and separate
+    ~/.hermes/profiles/chief_of_staff/claude_cli_sessions.json
+  request: mode=fresh, tools=30, cwd=/Users/dio/clawd, cli_effort=high
+  response: cached_tokens=118632, cache_write_tokens=48928,
+    context_pressure_tokens=1660
+```
+
+Observed non-blockers:
+
+- `Session DB flush cursor invalid after message repair` appeared during
+  Claude CLI internal tool shadow-persist. This is the documented recovery
+  path that preserves final assistant/tool audit rows after message repair.
+- `chief_of_staff` logged WhatsApp as unpaired after restart. Telegram connected
+  and the chief synthetic Telegram smoke passed; this is not a Claude CLI or
+  multibot regression.
