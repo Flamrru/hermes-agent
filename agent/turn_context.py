@@ -409,7 +409,19 @@ def build_turn_context(
             "should_defer_preflight_to_real_usage",
             lambda _tokens: False,
         )
-        _preflight_deferred = _defer_preflight(_preflight_tokens)
+        _compression_tokens = _preflight_tokens
+        _compression_token_source = "rough"
+        try:
+            _last_context_pressure = int(_compressor.last_prompt_tokens or 0)
+        except Exception:
+            _last_context_pressure = 0
+        if (
+            str(getattr(agent, "api_mode", "") or "").strip().lower() == "claude_cli"
+            and _last_context_pressure > _compression_tokens
+        ):
+            _compression_tokens = _last_context_pressure
+            _compression_token_source = "last_provider_context"
+        _preflight_deferred = _defer_preflight(_compression_tokens)
         # Codex app-server threads are compacted by the codex agent itself;
         # Hermes only initiates compaction in "hermes" mode (#36801).
         _codex_native_auto = (
@@ -439,9 +451,10 @@ def build_turn_context(
 
         if _preflight_deferred:
             logger.info(
-                "Skipping preflight compression: rough estimate ~%s >= %s, "
+                "Skipping preflight compression: context estimate ~%s (%s) >= %s, "
                 "but last real provider prompt was %s after compression",
-                f"{_preflight_tokens:,}",
+                f"{_compression_tokens:,}",
+                _compression_token_source,
                 f"{_compressor.threshold_tokens:,}",
                 f"{_compressor.last_real_prompt_tokens:,}",
             )
@@ -458,24 +471,25 @@ def build_turn_context(
                 "(mode=%s); Hermes will not start thread compaction here.",
                 getattr(agent, "codex_app_server_auto_compaction", "native"),
             )
-        elif _compressor.should_compress(_preflight_tokens):
+        elif _compressor.should_compress(_compression_tokens):
             logger.info(
-                "Preflight compression: ~%s tokens >= %s threshold (model %s, ctx %s)",
-                f"{_preflight_tokens:,}",
+                "Preflight compression: ~%s tokens (%s) >= %s threshold (model %s, ctx %s)",
+                f"{_compression_tokens:,}",
+                _compression_token_source,
                 f"{_compressor.threshold_tokens:,}",
                 agent.model,
                 f"{_compressor.context_length:,}",
             )
             agent._emit_status(
-                f"📦 Preflight compression: ~{_preflight_tokens:,} tokens "
+                f"📦 Preflight compression: ~{_compression_tokens:,} tokens "
                 f">= {_compressor.threshold_tokens:,} threshold. "
                 "This may take a moment."
             )
             for _pass in range(3):
                 _orig_len = len(messages)
-                _orig_tokens = _preflight_tokens
+                _orig_tokens = _compression_tokens
                 messages, active_system_prompt = agent._compress_context(
-                    messages, system_message, approx_tokens=_preflight_tokens,
+                    messages, system_message, approx_tokens=_compression_tokens,
                     task_id=effective_task_id,
                 )
                 # Re-estimate now so size-only compression (same row count,
@@ -487,8 +501,10 @@ def build_turn_context(
                     system_prompt=active_system_prompt or "",
                     tools=agent.tools or None,
                 )
+                _compression_tokens = _preflight_tokens
+                _compression_token_source = "rough"
                 if not _compression_made_progress(
-                    _orig_len, len(messages), _orig_tokens, _preflight_tokens
+                    _orig_len, len(messages), _orig_tokens, _compression_tokens
                 ):
                     break  # Cannot compress further: neither rows nor tokens moved
                 conversation_history = conversation_history_after_compression(
@@ -499,7 +515,7 @@ def build_turn_context(
                 agent._last_content_with_tools = None
                 agent._last_content_tools_all_housekeeping = False
                 agent._mute_post_response = False
-                if not _compressor.should_compress(_preflight_tokens):
+                if not _compressor.should_compress(_compression_tokens):
                     break
 
     # Plugin hook: pre_llm_call (context injected into user message, not system prompt).

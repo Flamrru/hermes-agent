@@ -142,9 +142,11 @@ the detailed chronology below, but do not duplicate it here.
     `image.upload` and retry `image.attach` with the returned Mac Mini path.
   - User-attached images should be shown to the active main model directly
     whenever native image routing is available (`cli_images=1` for Claude CLI).
-    For that current image turn, do not advertise `vision_analyze` in the main
-    request; it is a fallback/tool path, not an acceptable replacement for
-    direct Opus pixel input unless the user explicitly asks for that route.
+    For Claude CLI main calls with a vision-capable main model, suppress
+    `vision_analyze` consistently across image turns and text follow-ups. This
+    keeps Claude Code's tool hash/prompt cache stable while preventing the model
+    from detouring current images through auxiliary OCR/vision instead of direct
+    Opus pixel input.
   - 2026-06-08 live audit fix: a TUI/SDK-print image turn logged
     `cli_images=1` and wrote a valid `@/absolute/path` image ref, but Claude
     Code treated the ref as text and replied that it could not open the image.
@@ -248,9 +250,17 @@ the detailed chronology below, but do not duplicate it here.
     bindings; normal follow-ups must still use resume/delta and preserve cache
     behavior afterward.
     2026-06-21 fast-follow: also strip/stale hybrid Claude-Code wording such
-    as `Hermes reconnectet gerade`, `reconnecting`, and `Tools zurückholen`
-    when it is tied to ToolSearch/lazy tool discovery; those are not verified
-    Gateway lifecycle events.
+    as `Hermes reconnectet gerade`, `reconnecting`, `Tools zurückholen`, and
+    `Tools reconnecten` when tied to ToolSearch/lazy tool discovery; those are
+    not verified Gateway lifecycle events.
+  - 2026-06-22 final-response compaction parity: Claude CLI
+    `context_pressure_tokens` must trigger Hermes compression after final text
+    responses as well as after tool-continuation responses. Preflight also
+    treats the last Claude-CLI provider context pressure as a lower bound so a
+    small rough Hermes transcript estimate cannot skip needed compaction.
+    After manually compacting a live DB session, remove the matching
+    `~/.hermes/claude_cli_sessions.json` bindings; otherwise Claude Code may
+    resume the old fat JSONL despite Hermes loading compacted DB history.
   - Claude CLI usage normalization now handles `api_mode=claude_cli` before the
     generic Anthropic branch. Claude Code's `input_tokens` bucket stays the
     non-cache input count, while
@@ -696,6 +706,11 @@ CLI while tool/progress behavior still runs through the gateway process.
 Use `--internal` for diagnostics when Codex does not have a real platform
 sender identity to pass; this bypasses user authorization only, not the
 gateway/session/agent/tool pipeline.
+
+For image diagnostics, the same smoke-control server accepts raw payloads with
+`message_type=photo`, `media_urls=[...]`, and `media_types=[...]`. Use this for
+synthetic Telegram-shaped image smokes when the normal CLI wrapper is not
+enough; it still enters the running Gateway as a platform `MessageEvent`.
 
 For Codex-run routine smokes, prefer a synthetic positive DM target such as
 `telegram:990104346` with `--internal` and without `--deliver-response`. Do not
@@ -2774,3 +2789,72 @@ Rollout note:
   fast-follow changes the final commit. Rebuild and redeploy the MacBook app
   again from the post-record private HEAD, then verify `install-stamp.json`
   matches the final commit and `dirty: false`.
+
+## 2026-06-22 Claude CLI Final-Response Compression Fix
+
+Incident:
+
+- Long session `20260604_140855_e4e37b52` (`Medihub Pricing Discussion`) reached
+  Claude CLI `context_pressure_tokens` around 550K+ while Hermes DB still showed
+  all 236 messages active. The automatic post-response compression path only ran
+  on tool-continuation responses, so a final-text turn could end above threshold
+  without compacting. The next preflight saw only the smaller rough Hermes
+  transcript estimate and did not compact before Claude resumed the fat JSONL.
+
+Patch:
+
+- `agent/conversation_loop.py`: shared post-response compression helper now runs
+  after tool turns and after final text responses.
+- `agent/turn_context.py`: Claude-CLI preflight uses the last provider
+  context-pressure value as a lower bound for compression decisions.
+- Targeted regression: `tests/run_agent/test_context_token_tracking.py` covers
+  final-response compression from Claude-CLI `context_pressure_tokens`.
+
+Emergency session rescue:
+
+- Backups created:
+  `~/.hermes/state.db.backup-pre-cli-compaction-20260622_164101` and
+  `~/.hermes/claude_cli_sessions.json.backup-pre-cli-compaction-20260622_164101`.
+- `SessionDB.archive_and_compact()` soft-archived the 236 original active rows
+  (`active=0, compacted=1`) and inserted one compact live handoff row.
+- Removed Claude CLI bindings for old JSONLs
+  `b5915ac9-d6d5-49ff-9127-38d7d04a7f77`,
+  `6cee6fcd-4b80-4a9c-ad9e-ec33d01e0212`,
+  `c2b30e29-4ef1-4dad-b875-7e7baae773a8`, and
+  `96de3a4c-158a-4773-9273-355393b426a7`.
+- Artifact fact preserved in handoff: final HTML is
+  `/Users/dio/clawd/medi/felix-presentation/OFFERS.html` and was written after
+  the DB's last live row; use that file as source of truth.
+
+## 2026-06-23 Claude CLI Native-Image Tool-Surface Stabilization
+
+Incident:
+
+- Image turns in the fitness-coach session alternated between a Claude CLI tool
+  schema without `vision_analyze` (`tools=30`) and text follow-ups with the full
+  schema (`tools=31`). That produced `context_part_changes=tools`,
+  `cache_miss_reason=tools_changed`, deferred MCP tool deltas, and occasional
+  visible Claude-Code wording such as `Tools reconnecten`.
+
+Patch:
+
+- Claude CLI main calls with a vision-capable main model now suppress
+  `vision_analyze` consistently, including image turns and text follow-ups. The
+  stable surface avoids image/text tool-hash churn and prevents the model from
+  using auxiliary OCR/vision for current attached images.
+- During validation, fresh synthetic Opus 4.8 smokes hit Claude provider 500s,
+  first on image turns and then on a plain text primer. Anthropic's status page
+  showed an active 2026-06-23 elevated-error incident across multiple models in
+  the same window, so do not attribute those 500s to Hermes tool filtering
+  without retesting after the provider incident clears.
+- Runtime-status hygiene also strips/stales false `Tools reconnecten` claims.
+
+Validation required for future edits:
+
+- Run the targeted native-image/tool-schema tests.
+- Restart Gateway and perform a real Telegram-shaped multiturn image smoke:
+  image turn, text follow-up, second image/follow-up. Confirm `cli_images=1`,
+  follow-ups use `mode=resume` with `delta_messages=1`, the advertised tool
+  count stays stable across image/text turns, `vision_analyze` is not called for
+  current attached images, and no visible reconnect/tool reconnection text
+  leaks.

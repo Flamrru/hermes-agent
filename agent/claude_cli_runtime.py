@@ -141,6 +141,8 @@ _CLAUDE_CLI_FALSE_RECONNECT_CLAUSE_RE = re.compile(
     r"(?:Lass\s+mich\s+(?:kurz\s+)?(?:die\s+)?Tools\s+zurückholen\s*)?"
     r"\(?Hermes\s+(?:reconnectet|reconnecting|reconnected)(?:\s+(?:gerade|grad))?\)?\.?"
     r"|"
+    r"(?:die\s+)?Tools\s+(?:reconnecten|reconnecting|reconnected)\.?"
+    r"|"
     r"(?:The\s+)?Hermes\s+(?:skill\s+)?tools\s+(?:just\s+)?disconnected\s+mid-session\s+"
     r"but\s+the\s+server\s+is\s+reconnecting\.?\s*Let\s+me\s+re-acquire\s+them"
     r"(?:\s*[–—-]\s*[^\n.]*)?\.?"
@@ -1123,7 +1125,9 @@ def _claude_cli_mcp_tool_prompt(tool_names: Iterable[str] | None) -> str:
         "tool list are not Gateway reconnects or restarts. Never tell the user "
         "Hermes/Gateway restarted or reconnected unless an explicit Gateway "
         "event or verified log/process evidence shows that. If `process.list` "
-        "is empty, verify registry/OS/logs before explaining why."
+        "is empty, verify registry/OS/logs before explaining why. When images "
+        "are attached directly in the current user turn, inspect those image "
+        "parts yourself instead of routing them through OCR or auxiliary vision."
     )
 
 

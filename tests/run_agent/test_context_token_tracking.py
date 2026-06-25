@@ -149,6 +149,7 @@ def test_claude_cli_cache_read_uses_transcript_estimate_for_context(monkeypatch)
         lambda messages: 144_669,
     )
     agent = _make_agent(monkeypatch, "claude_cli", "anthropic", resp)
+    agent.compression_enabled = False
     agent.run_conversation("hi")
 
     assert agent.session_prompt_tokens == 2_084_080
@@ -179,9 +180,50 @@ def test_claude_cli_resume_pressure_uses_jsonl_estimate_for_context(monkeypatch)
         lambda messages: 144_669,
     )
     agent = _make_agent(monkeypatch, "claude_cli", "anthropic", resp)
-    agent.run_conversation("hi")
+    agent.compression_enabled = False
+    agent.run_conversation("hi", task_id="default")
 
     assert agent.session_prompt_tokens == 2_084_080
     assert agent.session_cache_read_tokens == 2_058_463
     assert agent.session_cache_write_tokens == 25_577
     assert agent.context_compressor.last_prompt_tokens == 301_000
+
+
+def test_claude_cli_final_response_triggers_compression_from_context_pressure(monkeypatch):
+    resp = lambda: SimpleNamespace(
+        choices=[SimpleNamespace(index=0, message=SimpleNamespace(
+            role="assistant", content="ok", tool_calls=None, reasoning_content=None,
+        ), finish_reason="stop")],
+        usage=SimpleNamespace(
+            prompt_tokens=40,
+            completion_tokens=100,
+            total_tokens=140,
+            context_pressure_tokens=601_000,
+        ),
+        model="claude-opus-4-8",
+    )
+    agent = _make_agent(monkeypatch, "claude_cli", "anthropic", resp)
+    agent.compression_enabled = True
+    agent.context_compressor.threshold_tokens = 500_000
+    calls = []
+
+    def _fake_compress(messages, system_message, approx_tokens=None, task_id="default", **_kwargs):
+        calls.append(
+            {
+                "approx_tokens": approx_tokens,
+                "last_content": messages[-1].get("content"),
+                "task_id": task_id,
+            }
+        )
+        return messages, system_message
+
+    agent._compress_context = _fake_compress
+    agent.run_conversation("hi", task_id="default")
+
+    assert calls == [
+        {
+            "approx_tokens": 601_000,
+            "last_content": "ok",
+            "task_id": "default",
+        }
+    ]

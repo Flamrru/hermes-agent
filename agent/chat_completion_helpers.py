@@ -232,8 +232,7 @@ def _filter_tools_for_native_image_turn(agent, tools: Any, api_messages: list) -
     an unnecessary Hermes tool call. Text fallback turns do not carry image
     parts into this helper, so their ``vision_analyze`` path remains intact.
     """
-    image_count = _latest_user_native_image_count(api_messages)
-    if image_count <= 0 or not isinstance(tools, list):
+    if not isinstance(tools, list):
         return tools
 
     try:
@@ -241,6 +240,25 @@ def _filter_tools_for_native_image_turn(agent, tools: Any, api_messages: list) -
     except Exception:
         supports_native_vision = False
     if not supports_native_vision:
+        return tools
+
+    if str(getattr(agent, "api_mode", "") or "").strip().lower() == "claude_cli":
+        filtered = [
+            tool for tool in tools
+            if _tool_definition_name(tool) != "vision_analyze"
+        ]
+        if len(filtered) == len(tools):
+            return tools
+        logger.info(
+            "%sClaude CLI main call: suppressing vision_analyze in the tool "
+            "schema so native image/text turns keep a stable cache surface and "
+            "current images stay on direct model vision",
+            getattr(agent, "log_prefix", ""),
+        )
+        return filtered
+
+    image_count = _latest_user_native_image_count(api_messages)
+    if image_count <= 0:
         return tools
 
     filtered = [

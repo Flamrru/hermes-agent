@@ -166,6 +166,71 @@ def _context_prompt_tokens_for_tracking(
     return rough_tokens if rough_tokens > 0 else prompt_tokens
 
 
+def _post_response_context_tokens_for_compression(
+    agent: Any,
+    messages: List[Dict[str, Any]],
+) -> int:
+    """Return the best available context-pressure count after a model response."""
+    _compressor = getattr(agent, "context_compressor", None)
+    if _compressor is None:
+        return 0
+    try:
+        last_prompt_tokens = int(getattr(_compressor, "last_prompt_tokens", 0) or 0)
+    except Exception:
+        last_prompt_tokens = 0
+    if last_prompt_tokens > 0:
+        return last_prompt_tokens
+    if last_prompt_tokens == -1:
+        # Compression just ran and no provider-reported post-compaction usage
+        # has arrived yet. Avoid treating schema-heavy rough estimates as real
+        # context pressure immediately after compaction.
+        return 0
+    try:
+        return int(
+            estimate_request_tokens_rough(
+                messages,
+                tools=getattr(agent, "tools", None) or None,
+            )
+            or 0
+        )
+    except Exception:
+        return 0
+
+
+def _maybe_compress_after_response(
+    agent: Any,
+    messages: List[Dict[str, Any]],
+    system_message: str,
+    active_system_prompt: str,
+    *,
+    task_id: str = "default",
+) -> tuple[List[Dict[str, Any]], str, bool]:
+    """Run Hermes-native compression after a provider response if needed."""
+    _compressor = getattr(agent, "context_compressor", None)
+    if not getattr(agent, "compression_enabled", False) or _compressor is None:
+        return messages, active_system_prompt, False
+
+    _real_tokens = _post_response_context_tokens_for_compression(agent, messages)
+    if not _real_tokens or not _compressor.should_compress(_real_tokens):
+        return messages, active_system_prompt, False
+
+    agent._safe_print("  ⟳ compacting context…")
+    _approx_tokens = getattr(_compressor, "last_prompt_tokens", 0)
+    try:
+        _approx_tokens = int(_approx_tokens or 0)
+    except Exception:
+        _approx_tokens = 0
+    if _approx_tokens <= 0:
+        _approx_tokens = _real_tokens
+    messages, active_system_prompt = agent._compress_context(
+        messages,
+        system_message,
+        approx_tokens=_approx_tokens,
+        task_id=task_id,
+    )
+    return messages, active_system_prompt, True
+
+
 def _claude_cli_internal_tool_iteration_count(
     messages: Optional[List[Dict[str, Any]]],
 ) -> tuple[int, bool]:
@@ -4967,49 +5032,16 @@ def run_conversation(
                 if _tc_names == {"execute_code"}:
                     agent.iteration_budget.refund()
                 
-                # Use real token counts from the API response to decide
-                # compression.  prompt_tokens + completion_tokens is the
-                # actual context size the provider reported plus the
-                # assistant turn — a tight lower bound for the next prompt.
-                # Tool results appended above aren't counted yet, but the
-                # threshold (default 50%) leaves ample headroom; if tool
-                # results push past it, the next API call will report the
-                # real total and trigger compression then.
-                #
-                # If last_prompt_tokens is 0 (stale after API disconnect
-                # or provider returned no usage data), fall back to rough
-                # estimate to avoid missing compression.  Without this,
-                # a session can grow unbounded after disconnects because
-                # should_compress(0) never fires.  (#2153)
-                _compressor = agent.context_compressor
-                if _compressor.last_prompt_tokens > 0:
-                    # Only use prompt_tokens — completion/reasoning
-                    # tokens don't consume context window space.
-                    # Thinking models (GLM-5.1, QwQ, DeepSeek R1)
-                    # inflate completion_tokens with reasoning,
-                    # causing premature compression.  (#12026)
-                    _real_tokens = _compressor.last_prompt_tokens
-                elif _compressor.last_prompt_tokens == -1:
-                    # Compression just ran and no API-reported prompt count
-                    # has arrived yet. Avoid treating a schema-heavy rough
-                    # post-compression estimate as real context pressure.
-                    _real_tokens = 0
-                else:
-                    # Include tool schemas — with 50+ tools enabled
-                    # these add 20-30K tokens the messages-only
-                    # estimate misses, which can skip compression
-                    # past the configured threshold (#14695).
-                    _real_tokens = estimate_request_tokens_rough(
-                        messages, tools=agent.tools or None
-                    )
-
-                if agent.compression_enabled and _compressor.should_compress(_real_tokens):
-                    agent._safe_print("  ⟳ compacting context…")
-                    messages, active_system_prompt = agent._compress_context(
-                        messages, system_message,
-                        approx_tokens=agent.context_compressor.last_prompt_tokens,
+                messages, active_system_prompt, _compressed_after_response = (
+                    _maybe_compress_after_response(
+                        agent,
+                        messages,
+                        system_message,
+                        active_system_prompt,
                         task_id=effective_task_id,
                     )
+                )
+                if _compressed_after_response:
                     conversation_history = conversation_history_after_compression(
                         agent, messages
                     )
@@ -5476,6 +5508,20 @@ def run_conversation(
                     continue
 
                 messages.append(final_msg)
+
+                messages, active_system_prompt, _compressed_after_response = (
+                    _maybe_compress_after_response(
+                        agent,
+                        messages,
+                        system_message,
+                        active_system_prompt,
+                        task_id=effective_task_id,
+                    )
+                )
+                if _compressed_after_response:
+                    conversation_history = conversation_history_after_compression(
+                        agent, messages
+                    )
                 
                 _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
                 if not agent.quiet_mode:

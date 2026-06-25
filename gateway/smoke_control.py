@@ -194,8 +194,23 @@ class GatewaySmokeControlServer:
             return {"ok": False, "error": f"unknown_platform:{platform_name}"}
 
         text = str(request.get("message") or "")
-        if not text.strip():
+        media_urls = [
+            str(item)
+            for item in (request.get("media_urls") or [])
+            if str(item or "").strip()
+        ]
+        media_types = [
+            str(item)
+            for item in (request.get("media_types") or [])
+            if str(item or "").strip()
+        ]
+        if not text.strip() and not media_urls:
             return {"ok": False, "error": "empty_message"}
+        message_type_raw = str(request.get("message_type") or MessageType.TEXT.value).strip().lower()
+        try:
+            message_type = MessageType(message_type_raw)
+        except Exception:
+            return {"ok": False, "error": f"unknown_message_type:{message_type_raw}"}
 
         chat_id = str(request.get("chat_id") or "").strip()
         thread_id_raw = request.get("thread_id")
@@ -226,9 +241,11 @@ class GatewaySmokeControlServer:
         deliver_response = bool(request.get("deliver_response"))
         event = MessageEvent(
             text=text,
-            message_type=MessageType.TEXT,
+            message_type=message_type,
             source=source,
             message_id=str(request.get("message_id") or f"smoke-{int(time.time() * 1000)}"),
+            media_urls=media_urls,
+            media_types=media_types,
             internal=bool(request.get("internal", False)),
             suppress_platform_delivery=not deliver_response,
         )

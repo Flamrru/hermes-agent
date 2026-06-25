@@ -67,6 +67,53 @@ async def test_smoke_control_runs_turn_in_live_runner(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_smoke_control_can_inject_photo_event(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    calls = []
+
+    class FakeRunner:
+        config = _FakeConfig()
+        adapters = {}
+
+        def __init__(self):
+            self.session_store = SimpleNamespace(
+                get_or_create_session=lambda _source: SimpleNamespace(
+                    session_id="sess-image-smoke",
+                    session_key="telegram:990104350",
+                )
+            )
+
+        async def _handle_message(self, event):
+            calls.append(event)
+            return "ok:image"
+
+    server = GatewaySmokeControlServer(FakeRunner())
+    await server.start()
+    try:
+        result = await send_smoke_request(
+            {
+                "action": "turn",
+                "platform": "telegram",
+                "chat_id": "990104350",
+                "message": "smoke image",
+                "message_type": "photo",
+                "media_urls": ["/tmp/hermes-smoke-image.png"],
+                "media_types": ["image/png"],
+            },
+            timeout=3,
+        )
+    finally:
+        await server.stop()
+
+    assert result["ok"] is True
+    assert result["response"] == "ok:image"
+    assert calls[0].message_type.value == "photo"
+    assert calls[0].media_urls == ["/tmp/hermes-smoke-image.png"]
+    assert calls[0].media_types == ["image/png"]
+
+
+@pytest.mark.asyncio
 async def test_smoke_control_deliver_response_uses_adapter(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 

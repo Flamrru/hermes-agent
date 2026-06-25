@@ -1724,8 +1724,31 @@ class TestBuildApiKwargs:
         assert kwargs["messages"] is messages
         assert kwargs["timeout"] == 1800.0
 
-    def test_native_image_turn_hides_vision_analyze_tool_for_main_call(self, agent):
+    def test_claude_cli_main_call_hides_vision_analyze_for_native_vision_cache(self, agent):
         agent.api_mode = "claude_cli"
+        agent.tools = _make_tool_defs("vision_analyze", "terminal")
+        messages = [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Read this image"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,QUFBQQ=="},
+                },
+            ],
+        }]
+
+        with patch.object(agent, "_model_supports_vision", return_value=True):
+            kwargs = agent._build_api_kwargs(messages)
+
+        assert [t["function"]["name"] for t in kwargs["tools"]] == ["terminal"]
+        assert [t["function"]["name"] for t in agent.tools] == [
+            "vision_analyze",
+            "terminal",
+        ]
+
+    def test_non_claude_cli_native_image_turn_hides_vision_analyze_tool(self, agent):
+        agent.api_mode = "chat_completions"
         agent.tools = _make_tool_defs("vision_analyze", "terminal")
         messages = [{
             "role": "user",
@@ -1769,7 +1792,7 @@ class TestBuildApiKwargs:
             "terminal",
         ]
 
-    def test_followup_without_new_image_keeps_vision_analyze_tool(self, agent):
+    def test_claude_cli_followup_without_new_image_keeps_same_native_vision_tool_surface(self, agent):
         agent.api_mode = "claude_cli"
         agent.tools = _make_tool_defs("vision_analyze", "terminal")
         messages = [
@@ -1790,10 +1813,7 @@ class TestBuildApiKwargs:
         with patch.object(agent, "_model_supports_vision", return_value=True):
             kwargs = agent._build_api_kwargs(messages)
 
-        assert [t["function"]["name"] for t in kwargs["tools"]] == [
-            "vision_analyze",
-            "terminal",
-        ]
+        assert [t["function"]["name"] for t in kwargs["tools"]] == ["terminal"]
 
     def test_public_moonshot_kimi_k2_5_omits_temperature(self, agent):
         """Kimi models should NOT have client-side temperature overrides.
@@ -4707,7 +4727,7 @@ class TestRunConversation:
         assert result["final_response"] == "Recovered after remint"
 
     def test_context_compression_triggered(self, agent):
-        """When compressor says should_compress, compression runs."""
+        """When context stays over threshold, both post-tool and final compression can run."""
         self._setup_agent(agent)
         agent.compression_enabled = True
 
@@ -4732,7 +4752,9 @@ class TestRunConversation:
                 "compressed system prompt",
             )
             result = agent.run_conversation("search something")
-        mock_compress.assert_called_once()
+        assert mock_compress.call_count == 2
+        assert mock_compress.call_args_list[0].kwargs["approx_tokens"] == 134
+        assert mock_compress.call_args_list[1].kwargs["approx_tokens"] == 70
         assert result["final_response"] == "All done"
         assert result["completed"] is True
 

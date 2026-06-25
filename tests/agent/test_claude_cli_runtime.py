@@ -96,6 +96,8 @@ def test_runtime_runs_claude_stream_json_with_mcp(tmp_path, monkeypatch):
     assert "XML `<invoke ...>`" in system_prompt
     assert "Those are not execution" in system_prompt
     assert "native `ToolSearch` may be used only to inspect" in system_prompt
+    assert "inspect those image parts yourself" in system_prompt
+    assert "instead of routing them through OCR or auxiliary vision" in system_prompt
     assert "--append-system-prompt" not in cmd
     assert "--append-system-prompt-file" not in cmd
     assert "read_file" not in captured["kwargs"]["input"]
@@ -327,11 +329,13 @@ def test_runtime_strips_false_gateway_restart_status_from_prompt_stream_and_fina
     leaked_history = (
         "Berechtigter Zweifel. Hermes verbindet gerade neu — ich hol mir die Tools.\n\n"
         "Lass mich kurz die Tools zurückholen (Hermes reconnectet gerade).\n\n"
+        "Tools reconnecten.\n\n"
         "Warum dein Zweifel berechtigt war: der `process list` war leer, weil der "
         "Gateway-Neustart das Tracking gekappt hat."
     )
     leaked_stream = (
         "Los geht's. Lass mich kurz die Tools zurückholen (Hermes reconnectet gerade).\n\n"
+        "Tools reconnecten.\n\n"
         "Einziger Haken: die Auto-Benachrichtigung ist durch den Gateway-Neustart tot."
     )
     stdout = "\n".join(
@@ -367,10 +371,12 @@ def test_runtime_strips_false_gateway_restart_status_from_prompt_stream_and_fina
     assert "Hermes verbindet" not in captured["input"]
     assert "Hermes reconnectet" not in captured["input"]
     assert "Tools zurückholen" not in captured["input"]
+    assert "Tools reconnecten" not in captured["input"]
     assert "Gateway-Neustart" not in captured["input"]
     assert "Hermes verbindet" not in "".join(streamed)
     assert "Hermes reconnectet" not in "".join(streamed)
     assert "Tools zurückholen" not in "".join(streamed)
+    assert "Tools reconnecten" not in "".join(streamed)
     assert "Gateway-Neustart" not in response.choices[0].message.content
     assert response.choices[0].message.content == "Los geht's."
 
