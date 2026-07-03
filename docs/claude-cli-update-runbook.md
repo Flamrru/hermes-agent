@@ -3146,3 +3146,94 @@ Rollout requirements from this final scratch head:
   private HEAD with `dirty: false`.
 - Run synthetic and real Telegram smokes, including resume/delta, image/browser
   vision, skills, and chief-of-staff, then append the live rollout result below.
+
+Live rollout verification:
+
+```text
+validated runtime head: 9b9d9583928e459aaa7ce6c4f92ba696571ac2c0
+private backup branch:
+  backup/claude-cli-provider-before-fastfollow-20260703-123527
+private push:
+  codex/claude-cli-provider -> private/codex/claude-cli-provider
+  followed by this runbook-only rollout record
+
+default gateway PID after restart: 60874
+chief_of_staff gateway PID after restart: 61921
+MacBook Desktop installed stamp:
+  commit=9b9d9583928e459aaa7ce6c4f92ba696571ac2c0
+  branch=codex/claude-cli-provider
+  dirty=false
+```
+
+Live checkout validation after moving the branch:
+
+```text
+npm ci --no-audit: passed
+py_compile core Claude CLI / gateway files: passed
+Focused Claude CLI/Gateway tests: 413 passed
+Desktop typecheck: passed
+Live security/gateway matrix: 488 passed, 2 warnings
+Desktop production build: passed
+Electron dir package for mac-arm64: passed
+MacBook deploy to /Applications/Hermes.app: passed
+```
+
+The two warnings were Matrix dependency deprecation warnings.
+
+Synthetic Gateway smokes after restart:
+
+```text
+CLI_POST_FASTFOLLOW_SMOKE_20260703_01: OK
+  tools: terminal, write_file, read_file, search_files, skills_list
+  note: cwd/repo reported as /Users/dio/Clawd because that is the active
+    Hermes workspace, not the hermes-agent repo.
+
+CLI_POST_FASTFOLLOW_RESUME_20260703_01: OK
+  same session_id=20260703_121856_2def2c2a
+  request: mode=resume, delta_messages=1, prompt_chars=283,
+    context_changed=False, prefix_changed=False
+  response: cached_tokens=74609, cache_write_tokens=20204,
+    context_pressure_tokens=14474
+
+CLI_POST_FASTFOLLOW_BROWSER_20260703_01: OK
+  tools: browser_navigate, browser_vision, write_file, read_file
+  main request: mode=resume, delta_messages=1, prompt_chars=481,
+    input_format=text, context_changed=False, prefix_changed=False,
+    cli_images=0
+  auxiliary vision request: task_id=auxiliary:vision, input_format=stream-json,
+    tools=0, cli_images=1, prompt_chars=140
+  response: cached_tokens=215608, cache_write_tokens=6720,
+    context_pressure_tokens=16581, cache=97%
+  no `data:image` prompt bloat found in the fresh log window
+
+CHIEF_POST_FASTFOLLOW_SMOKE_20260703_01: OK
+  tools: terminal, write_file, read_file
+  request: mode=resume, delta_messages=1, prompt_chars=313
+  one-time context_changed=True because the chief tool schema changed during
+    this upstream update
+  response: cached_tokens=149317, cache_write_tokens=75652,
+    context_pressure_tokens=15244
+```
+
+Restart caution from this rollout:
+
+- The default gateway had an active real Telegram image turn when
+  `hermes gateway restart` was issued. The drain waited 180s, then interrupted
+  the running Claude CLI call. Hermes auto-resumed and eventually completed the
+  user-visible turn, but an orphaned Claude subprocess remained and had to be
+  terminated manually after the gateway reported no active task.
+- Before future restarts, check for active user turns and for running
+  `^claude --output-format stream-json` processes. If a real turn is active,
+  prefer waiting for completion unless the user explicitly wants interruption.
+- After this restart, a default background review patched
+  `~/.hermes/skills/productivity/fitness-coach/SKILL.md` outside this repo.
+  That is not part of the hermes-agent branch and was not committed here.
+
+Post-rollout status:
+
+- No Claude CLI subprocesses were left running after the synthetic smokes.
+- Default and `chief_of_staff` profiles are separate, intentional Hermes
+  multibot processes. Do not delete one to "deduplicate" them.
+- The MacBook Desktop app was rebuilt and deployed from the validated runtime
+  head. Runbook-only commits after the deploy do not require a Desktop rebuild,
+  but any backend or Desktop code rebase must repeat the deploy step.
