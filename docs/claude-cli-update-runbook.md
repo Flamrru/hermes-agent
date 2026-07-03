@@ -3215,6 +3215,26 @@ CHIEF_POST_FASTFOLLOW_SMOKE_20260703_01: OK
     context_pressure_tokens=15244
 ```
 
+Real Telegram image turn observed after rollout:
+
+```text
+message: "Pistaciova z mali ami torta este" with 1 attached image
+session: 20260629_210549_7eb906
+request: mode=resume, delta_messages=5, prompt_chars=1452,
+  input_format=stream-json, cli_images=1, context_changed=False
+tools observed: execute_code, text_to_speech
+delivery: streamed content already delivered, normal final send suppressed
+response: cached_tokens=316279, cache_write_tokens=187813,
+  context_pressure_tokens=116300, cache=63%
+fresh log window: no `data:image` prompt bloat
+```
+
+This real turn was expensive because it used an old high-context group thread
+and produced a very long Opus response. That is distinct from the CLI transport
+bug class this runbook defends against: the request did not fall back to
+full-history replay because of our provider path, did not lose native image
+routing, and did not inline base64 image data into the text prompt.
+
 Restart caution from this rollout:
 
 - The default gateway had an active real Telegram image turn when
