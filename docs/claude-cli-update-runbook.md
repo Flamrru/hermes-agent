@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-06-19, branch `codex/claude-cli-provider`.
+Last curated update: 2026-07-03, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -3001,3 +3001,74 @@ Observed non-blockers:
 - `chief_of_staff` logged WhatsApp as unpaired after restart. Telegram connected
   and the chief synthetic Telegram smoke passed; this is not a Claude CLI or
   multibot regression.
+
+## 2026-07-03 Upstream Rebase Preview
+
+Rebase scope:
+
+- Started from clean private branch `codex/claude-cli-provider` at `41448689f`.
+- Pushed backup branch
+  `backup/claude-cli-provider-before-update-20260703-112406` to `private`.
+- Rebasing was done in scratch worktree
+  `/tmp/hermes-rebase-preview-20260703-112406` on branch
+  `codex/claude-cli-provider-rebase-preview-20260703-112406`.
+- Target upstream was `origin/main` at `1c4cc00f7`. Do not treat this preview
+  as live until the scratch branch is fast-forwarded/force-with-lease pushed to
+  `private`, gateways are restarted, and MacBook Desktop is redeployed.
+
+Important conflict resolutions:
+
+- Preserved Claude CLI provider invariants: Anthropic `api_mode=claude_cli`,
+  Hermes system prompt through `--system-prompt`, MCP tools through Hermes,
+  follow-ups through `--resume`, normal follow-ups with `delta_messages=1`,
+  no full-history replay, no `data:image` text prompt bloat, and task-scoped
+  aux sessions.
+- `agent/conversation_loop.py` and `agent/turn_context.py`: kept upstream
+  post-response/final-answer compression helpers while preserving our
+  `conversation_history_after_compression(...)` rebasing so DB/session history
+  does not become stale after compaction.
+- `tui_gateway/server.py`: kept upstream `browser_delegate` recovery and kept
+  private TUI/Desktop `project` toolset folding; tests now expect
+  `["browser_delegate", "kanban", "memory", "project"]`.
+- `gateway/run.py`: restored upstream markdown-capable terminal progress blocks
+  completely (`_code_block_full` + `_code_block_short`) while keeping the
+  private fallback `_terminal_command_preview` for non-codeblock adapters.
+- Desktop split hook structure stays upstream-native; do not resurrect the old
+  monolithic `apps/desktop/src/app/session/hooks/use-prompt-actions.ts`.
+- Desktop tests were updated for upstream behavior that is now intentional:
+  pane width overrides persist, browser target titles include the URL path,
+  and model settings mocks must include optional MoA config functions.
+
+Scratch validation:
+
+```text
+git diff --check: passed
+py_compile core agent/gateway/tui files: passed
+Claude CLI runtime/tool-proxy/aux/provider: 363 passed
+Compression/context tracking matrix: 292 passed
+Gateway/TUI/browser_delegate/run_agent matrix: 1091 passed
+Desktop typecheck: passed
+Desktop renderer UI: 144 files, 1165 tests passed
+Desktop Electron/platform tests: 291 passed, 1 skipped
+```
+
+Scratch dependency note:
+
+- The rebased upstream Desktop requires newer npm dependencies than the old
+  live checkout had installed (`@codemirror/*`, `fflate`, MoA settings support,
+  etc.). In scratch, `npm ci --ignore-scripts --no-audit` was required before
+  Desktop tests. After the live branch is updated, run `npm ci` or equivalent
+  dependency refresh before building/deploying the MacBook Desktop bundle.
+
+Rollout still required after this preview:
+
+- Commit the scratch validation fixes and this runbook record.
+- Move `codex/claude-cli-provider` to the validated scratch HEAD.
+- Push only to `private` with `--force-with-lease`; never push to upstream
+  `origin`.
+- Refresh live checkout dependencies, restart both default and
+  `chief_of_staff` gateways, then run real Telegram smokes for text, tool,
+  resume/delta, `/new`, image/browser vision, skills, and chief-of-staff.
+- Rebuild and deploy the MacBook Desktop app from the final private HEAD and
+  verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`
+  matches that commit with `dirty: false`.

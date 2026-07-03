@@ -17437,9 +17437,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # Verbose mode can show the FULL terminal command as a fenced block
             # on adapters that opt into code blocks. Non-verbose ("all"/"new")
-            # stays a compact single-line preview so long shell scripts do not
-            # become permanent giant Telegram/Slack bubbles.
+            # wraps a capped single-line preview in a fence on markdown-capable
+            # adapters; plain-text platforms fall back to the short preview
+            # path below.
             _code_block_full = None
+            _code_block_short = None
             _terminal_command_preview = ""
             try:
                 _progress_adapter = self._adapter_for_source(source)
@@ -17451,10 +17453,25 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 and isinstance(args.get("command"), str)
                 and args["command"].strip()
             ):
+                from agent.display import get_tool_preview_max_len
+
                 _cmd_full = args["command"].rstrip()
                 _terminal_command_preview = _cmd_full
                 if getattr(_progress_adapter, "supports_code_blocks", False):
-                    _code_block_full = f"{emoji} {tool_name}\n```\n{_cmd_full}\n```"
+                    _block_header = (
+                        "" if last_was_terminal_block[0] else f"{emoji} {tool_name}\n"
+                    )
+                    _code_block_full = f"{_block_header}```\n{_cmd_full}\n```"
+                    _pl = get_tool_preview_max_len()
+                    _cap = _pl if _pl > 0 else 40
+                    _lines = _cmd_full.splitlines()
+                    _cmd_short = _lines[0] if _lines else _cmd_full
+                    _multiline = len(_lines) > 1
+                    if len(_cmd_short) > _cap:
+                        _cmd_short = _cmd_short[:_cap - 3] + "..."
+                    elif _multiline:
+                        _cmd_short = _cmd_short + " ..."
+                    _code_block_short = f"{_block_header}```\n{_cmd_short}\n```"
 
             # Verbose mode: show detailed arguments, respects tool_preview_length
             if progress_mode == "verbose":

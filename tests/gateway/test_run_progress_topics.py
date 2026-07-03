@@ -680,15 +680,11 @@ async def test_all_mode_keeps_markdown_terminal_args_compact(monkeypatch, tmp_pa
     assert result["final_response"] == "done"
     assert adapter.sent
     all_content = "\n".join(call["content"] for call in adapter.sent + adapter.edits)
+    assert "```" in all_content
     assert "```bash" not in all_content
     assert LongTerminalArgsAgent.LONG_CMD not in all_content
-
-    import re
-    match = re.search(r'terminal: "(.+?)"', all_content)
-    assert match, all_content
-    assert "\n" not in match.group(1)
-    assert len(match.group(1)) <= 40
-    assert match.group(1).endswith("...")
+    assert "print('x')" not in all_content
+    assert "python - <<'PY' ..." in all_content
 
 
 @pytest.mark.asyncio
@@ -1551,7 +1547,7 @@ class TerminalCommandAgent:
 @pytest.mark.asyncio
 async def test_terminal_progress_all_mode_renders_compact_preview(monkeypatch, tmp_path):
     """Terminal progress in non-verbose ("all"/"new") mode is collapsed to a
-    single quoted line capped at tool_preview_length so a long or multi-line
+    single fenced line capped at tool_preview_length so a long or multi-line
     command does not render as a huge persistent chat bubble (#42634)."""
     monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "all")
 
@@ -1589,11 +1585,11 @@ async def test_terminal_progress_all_mode_renders_compact_preview(monkeypatch, t
     assert result["final_response"] == "done"
     all_content = " ".join(call["content"] for call in adapter.sent)
     all_content += " ".join(call["content"] for call in adapter.edits)
-    assert "```" not in all_content
+    assert "```" in all_content
     assert "```bash" not in all_content
     # Non-verbose collapses to one capped line — the later command lines must
     # NOT appear (this was the "huge block" regression).
-    assert 'terminal: "' in all_content
+    assert "terminal\n```" in all_content
     assert "set -euo pipefail" in all_content
     assert "npm install -g hyperframes@latest" not in all_content
     assert "node --version" not in all_content
@@ -1692,7 +1688,7 @@ async def test_terminal_progress_no_bash_block_in_verbose_mode(monkeypatch, tmp_
 
 class MultiTerminalCommandAgent:
     """Emits several consecutive terminal tool.started events, then a
-    different tool, then terminal again — to exercise compact all-mode previews."""
+    different tool, then terminal again — to exercise compact all-mode blocks."""
 
     def __init__(self, **kwargs):
         self.tool_progress_callback = kwargs.get("tool_progress_callback")
@@ -1711,7 +1707,7 @@ class MultiTerminalCommandAgent:
 
 @pytest.mark.asyncio
 async def test_consecutive_terminal_progress_stays_compact_in_all_mode(monkeypatch, tmp_path):
-    """All-mode terminal progress must stay as compact one-line previews.
+    """All-mode terminal progress must stay as compact one-line fenced blocks.
 
     Full terminal bodies are reserved for verbose mode; otherwise Claude-CLI
     tool-heavy turns can create large, permanent Telegram progress bubbles.

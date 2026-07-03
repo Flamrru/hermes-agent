@@ -5952,6 +5952,55 @@ def test_session_list_returns_clean_error_when_state_db_is_unavailable(monkeypat
     assert "state.db unavailable: locking protocol" in resp["error"]["message"]
 
 
+def test_session_list_hides_cron_and_tool_rows(monkeypatch):
+    calls = []
+
+    class _DB:
+        def list_sessions_rich(self, *, source=None, limit=200, order_by_last_active=False, compact_rows=False):
+            calls.append((source, limit, order_by_last_active, compact_rows))
+            return [
+                {
+                    "id": "cron-1",
+                    "source": "cron",
+                    "title": "scheduled",
+                    "started_at": 300,
+                    "message_count": 2,
+                },
+                {
+                    "id": "tool-1",
+                    "source": "tool",
+                    "title": "subagent",
+                    "started_at": 250,
+                    "message_count": 2,
+                },
+                {
+                    "id": "telegram-1",
+                    "source": "telegram",
+                    "title": "real chat",
+                    "started_at": 200,
+                    "message_count": 4,
+                },
+                {
+                    "id": "tui-1",
+                    "source": "tui",
+                    "title": "desktop chat",
+                    "started_at": 100,
+                    "message_count": 6,
+                },
+            ]
+
+    monkeypatch.setattr(server, "_get_db", lambda: _DB())
+
+    resp = server.handle_request(
+        {"id": "1", "method": "session.list", "params": {"limit": 2}}
+    )
+
+    assert calls == [(None, 500, True, True)]
+    assert [row["id"] for row in resp["result"]["sessions"]] == [
+        "telegram-1",
+        "tui-1",
+    ]
+
 # --------------------------------------------------------------------------
 # session.delete — TUI resume picker `d` key
 # --------------------------------------------------------------------------
