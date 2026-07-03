@@ -3072,3 +3072,77 @@ Rollout still required after this preview:
 - Rebuild and deploy the MacBook Desktop app from the final private HEAD and
   verify `/Applications/Hermes.app/Contents/Resources/install-stamp.json`
   matches that commit with `dirty: false`.
+
+## 2026-07-03 Security/Desktop Fast-Follow Rebase
+
+The first 2026-07-03 preview above was validated and temporarily rolled out,
+but upstream advanced again before the update cycle was closed. A second
+scratch rebase was done before final rollout so the private branch also carries
+the newer upstream security, browser, dashboard, delegate, and desktop fixes.
+
+Rebase scope:
+
+- Scratch worktree:
+  `/tmp/hermes-rebase-preview-20260703-122437`
+- Scratch branch:
+  `codex/claude-cli-provider-rebase-preview-20260703-122437`
+- Target upstream after the final fetch: `origin/main` at `7485fe060`
+- Result before this record: `91` private commits ahead, `0` commits behind
+  `origin/main`
+- Both fast-follow rebases completed without conflicts.
+
+Upstream updates included in this fast-follow:
+
+- Gateway queued/native-image session-key fixes.
+- Desktop messaging-session polling and link-title destroyed-window guard.
+- Windows update self-healing for half-updated venvs.
+- Dashboard/API sensitive-file and media-path hardening.
+- Browser private-page input guards.
+- Removal of model-controlled delegate ACP transport.
+- Matrix dispatch failure isolation.
+
+Private invariants rechecked after the fast-follow:
+
+- Claude CLI remains an Anthropic provider runtime (`api_mode=claude_cli`), not
+  a replacement Hermes agent loop.
+- Main turns still pass Hermes' system prompt through `--system-prompt`; tools
+  still flow through Hermes MCP with `ToolSearch`, strict MCP config, and
+  `mcp__hermes__*`.
+- Follow-ups still use Claude CLI resume with normal `delta_messages=1`
+  behavior; no full-history replay is expected on healthy follow-ups.
+- Opus 4.6/4.7/4.8 normalization still appends `[1m]` unless explicitly
+  disabled.
+- Claude CLI image turns still avoid `data:image` prompt bloat and keep native
+  image routing through structured/hydrated image input.
+- Auxiliary/title/compression calls remain task-scoped; title failures should
+  stay out of user-visible Telegram messages.
+- Desktop MacBook deploy remains mandatory after this backend update.
+
+Scratch validation after the final fast-follow:
+
+```text
+py_compile Claude CLI / gateway / dashboard / delegate / browser files: passed
+Claude CLI runtime/tool-proxy/aux/title/pricing/provider: 409 passed
+Gateway native-image/session/TUI/progress/API media matrix: 453 passed
+Dashboard update/security/browser/delegate/matrix matrix: 467 passed, 2 warnings
+Run-agent/provider/context/compression matrix: 549 passed
+Desktop typecheck: passed
+Desktop renderer UI: 144 files, 1165 tests passed
+Desktop Electron/platform tests: 322 passed, 1 skipped
+```
+
+The two warnings were dependency deprecation warnings from the Matrix tests, not
+Claude CLI, Gateway, Desktop, or security regressions.
+
+Rollout requirements from this final scratch head:
+
+- Move the live `codex/claude-cli-provider` branch to the validated scratch
+  head.
+- Push only to `private` with force-with-lease. Never push this branch to
+  upstream `origin`.
+- Refresh live npm dependencies after the move.
+- Restart both default and `chief_of_staff` gateways.
+- Rebuild/deploy MacBook Desktop and verify the installed stamp matches the new
+  private HEAD with `dirty: false`.
+- Run synthetic and real Telegram smokes, including resume/delta, image/browser
+  vision, skills, and chief-of-staff, then append the live rollout result below.
