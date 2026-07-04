@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-07-03, branch `codex/claude-cli-provider`.
+Last curated update: 2026-07-04, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -290,6 +290,12 @@ the detailed chronology below, but do not duplicate it here.
     `model=claude-opus-4-8[1m]`, normal follow-ups should keep
     `mode=resume`/`delta_messages=1`, and token logs should show real
     cache-read/cache-write buckets.
+  - 2026-07-04 upstream carried more native context/compression/prompt-cache
+    work. Keep upstream's compressor behavior, but preserve the private
+    Claude-CLI pressure bridge: Claude CLI reported `context_pressure_tokens`
+    must still feed Hermes compression, DB/session history must still be
+    rebased after compression, and compression/title/vision auxiliary calls
+    must stay task-scoped so they do not pollute main resume bindings.
 - Built-in Hermes memory is callable and writes to `~/.hermes/memories`.
   Memory-full is expected bounded-memory behavior; failed adds return
   `current_entries`, recovery guidance, and next actions so the model can
@@ -3257,3 +3263,181 @@ Post-rollout status:
 - The MacBook Desktop app was rebuilt and deployed from the validated runtime
   head. Runbook-only commits after the deploy do not require a Desktop rebuild,
   but any backend or Desktop code rebase must repeat the deploy step.
+
+## 2026-07-04 Context/Compression Upstream Rebase
+
+This update was done because upstream advanced again with context/compression,
+prompt-cache, tool-call repair, image/vision, Telegram reconnect/shutdown,
+Desktop Capabilities/MCP, console/dashboard, security, custom provider/reasoning,
+cron/secret-scope, and optional `security/unbroker` work. The goal was to take
+upstream's newer context compressor behavior while defending the private Claude
+CLI provider path.
+
+Rebase scope:
+
+```text
+backup branch pushed to private:
+  backup/claude-cli-provider-before-update-20260704-200918
+scratch worktree:
+  /tmp/hermes-claude-cli-rebase-20260704-200918
+scratch branch:
+  scratch/claude-cli-rebase-20260704-200918
+target upstream:
+  origin/main at 7203898ce47c9ab90e64866d6cff0e6e9ad8d1cc
+validated private head:
+  1586d4baa520a13a157e750ab1988f0c350bd7d5
+result after final fetch:
+  95 private commits ahead, 0 commits behind origin/main
+```
+
+Important conflict resolutions:
+
+- `agent/auxiliary_client.py`: kept upstream's task fallback
+  (`auxiliary_task=task or "vision"`) and preserved the private runtime
+  credential/API-mode forwarding (`explicit_base_url`, `explicit_api_key`,
+  `api_mode=rpc_api_mode`). This protects title, vision, and compression aux
+  calls from silently falling back to the wrong runtime.
+- `tests/test_hermes_constants.py`: kept upstream's compact model wording while
+  preserving `max` as official and `xhigh` as a compatibility alias.
+- `apps/desktop/.../toolset-config-panel.test.tsx`: kept the private
+  `pointerType: "mouse"` Radix stability path.
+- `tests/tools/test_kanban_tools.py`: added a fixture reset for gateway session
+  ContextVars before env-based test setup. This is test isolation only; runtime
+  Kanban behavior was not changed.
+- `apps/desktop/src/app/settings/model-settings.test.tsx`: updated mocks and
+  React Query wrapping after upstream ModelSettings began importing
+  `useHermesConfigRecord` and profile-routing helpers.
+
+Private invariants rechecked during this rebase:
+
+- Claude CLI remains an Anthropic provider runtime (`api_mode=claude_cli`), not
+  a second Hermes agent loop.
+- Hermes still owns system prompt assembly, memory, skills, tool definitions,
+  approvals/guardrails, checkpoints, compression policy, and SQLite session
+  history. Claude CLI is only the model transport.
+- Main turns still use Hermes system prompt through `--system-prompt`, Hermes
+  MCP tools through `ToolSearch`/strict MCP/`mcp__hermes__*`, and normal
+  follow-ups through `--resume` with `delta_messages=1`.
+- Claude CLI context pressure still feeds Hermes compression. Upstream
+  compressor changes were kept, but the private post-response/final-response
+  pressure bridge and history rebasing must remain in place.
+- Structured image routing remains native: image turns use `stream-json`
+  image blocks and `cli_images=N`; no `data:image` text prompt bloat should
+  appear in fresh runtime logs.
+- Auxiliary title/vision/compression sessions remain task-scoped. Title remains
+  cheap Haiku where configured, and title failures must not leak into Telegram
+  user-visible responses.
+- Default and `chief_of_staff` remain intentional separate Hermes profile
+  gateways with separate sessions, memories, logs, and Claude CLI bindings.
+
+Scratch validation:
+
+```text
+py_compile critical Claude CLI/gateway files: passed
+Claude CLI/aux/title/compression/provider/gateway matrix: 760 passed, 2 warnings
+Context/compression/prompt-cache/message-repair/image/vision matrix: 456 passed
+Gateway/Telegram/MCP/Cron/Kanban matrix: 1203 passed, 1 skipped, 4 warnings
+npm ci --no-audit: passed
+Desktop typecheck: passed
+Desktop renderer UI: 146 files, 1179 tests passed
+Desktop Electron/script tests: 322 passed, 1 skipped
+```
+
+Productive checkout validation after moving the branch:
+
+```text
+npm ci --no-audit: passed
+py_compile critical Claude CLI/gateway files: passed
+Focused provider/runtime smoke tests: 90 passed
+Desktop typecheck: passed
+Desktop production build: passed
+Electron dir package for mac-arm64: passed
+MacBook deploy to /Applications/Hermes.app: passed
+```
+
+Gateway rollout:
+
+```text
+private push:
+  codex/claude-cli-provider -> private/codex/claude-cli-provider
+default gateway PID after restart:
+  40616
+chief_of_staff gateway PID after restart:
+  41104
+hermes --version after final fetch:
+  Hermes Agent v0.18.0 (2026.7.1)
+  upstream 7203898c
+  local 1586d4ba (+95 carried commits)
+  Up to date
+```
+
+Live Gateway smokes after restart:
+
+```text
+POST_REBASE_CLI_TEXT_SMOKE_20260704: OK
+  mode=resume, delta_messages=1, prompt_chars=369, input_format=text
+  context_changed=True, prefix_changed=False
+  note: first post-update turn had expected system-context change
+  response: cached_tokens=46573, cache_write_tokens=36228,
+    context_pressure_tokens=8800, context_pressure_source=jsonl
+
+POST_REBASE_CLI_RESUME_SMOKE_20260704: OK
+  same session_id=20260703_183947_2e5a2c27
+  mode=resume, delta_messages=1, prompt_chars=178, input_format=text
+  context_changed=False, prefix_changed=False
+  response: cached_tokens=62890, cache_write_tokens=3687,
+    context_pressure_tokens=9271, context_pressure_source=jsonl
+
+POST_REBASE_CLI_IMAGE_SMOKE_20260704: OK
+  same session_id=20260703_183947_2e5a2c27
+  Image routing: native (model supports vision)
+  Claude CLI main call suppressed vision_analyze for direct model vision
+  mode=resume, delta_messages=1, prompt_chars=284,
+    input_format=stream-json, cli_images=1
+  context_changed=False, prefix_changed=False
+  response: cached_tokens=192433, cache_write_tokens=8856,
+    context_pressure_tokens=13926, context_pressure_source=jsonl
+  no `data:image` found in relevant runtime logs
+
+CHIEF_POST_REBASE_SMOKE_20260704: OK
+  profile=chief_of_staff
+  mode=resume, delta_messages=1, prompt_chars=269, input_format=text
+  context_changed=False, prefix_changed=False
+  response: cached_tokens=168132, cache_write_tokens=83495,
+    context_pressure_tokens=15934, context_pressure_source=jsonl
+```
+
+Chief also spawned an auxiliary/title-style follow-up with a stale old aux
+binding after the main smoke. It resumed as a separate auxiliary task, not as
+the main Telegram session, and does not change the main CLI parity result. If
+future audits see repeated expensive aux resumes, inspect task-scoped aux
+binding eviction before changing main-turn behavior.
+
+MacBook Desktop deployment:
+
+```text
+previous installed MacBook app version:
+  0.17.0
+new installed MacBook app version:
+  0.17.0
+installed stamp:
+  commit=1586d4baa520a13a157e750ab1988f0c350bd7d5
+  branch=codex/claude-cli-provider
+  dirty=false
+MacBook app process after deploy:
+  /Applications/Hermes.app/Contents/MacOS/Hermes
+```
+
+The Desktop package still reports version `0.17.0` even though the CLI reports
+Hermes Agent `v0.18.0`. Do not bump that package version blindly during update
+work; use `install-stamp.json` as the authoritative private build identity.
+
+Status after this rollout:
+
+- Productive branch `codex/claude-cli-provider` is clean.
+- `private/codex/claude-cli-provider` points at the validated runtime head
+  `1586d4baa520a13a157e750ab1988f0c350bd7d5`.
+- `origin/main` is only fetched/tracked. No private commits were pushed to
+  upstream.
+- Default and `chief_of_staff` gateways are running after restart.
+- MacBook Desktop was rebuilt and redeployed from the validated private head.
