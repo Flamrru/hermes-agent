@@ -3435,8 +3435,10 @@ work; use `install-stamp.json` as the authoritative private build identity.
 Status after this rollout:
 
 - Productive branch `codex/claude-cli-provider` is clean.
-- `private/codex/claude-cli-provider` points at the validated runtime head
+- Validated runtime/deployed Desktop head:
   `1586d4baa520a13a157e750ab1988f0c350bd7d5`.
+- Later runbook-only commits on `private/codex/claude-cli-provider` do not
+  require a Desktop rebuild unless backend or Desktop code changes.
 - `origin/main` is only fetched/tracked. No private commits were pushed to
   upstream.
 - Default and `chief_of_staff` gateways are running after restart.
