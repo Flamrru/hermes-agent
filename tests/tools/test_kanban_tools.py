@@ -150,6 +150,9 @@ def test_kanban_tools_visible_with_toolset_config(monkeypatch, tmp_path):
 def worker_env(monkeypatch, tmp_path):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
     after we've created the task."""
+    from gateway.session_context import reset_session_vars
+    reset_session_vars()
+
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

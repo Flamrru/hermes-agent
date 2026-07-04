@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -22,8 +23,11 @@ const getHermesConfigRecord = vi.fn()
 const saveHermesConfig = vi.fn()
 const saveMoaModels = vi.fn()
 const startManualProviderOAuth = vi.fn()
+const setApiRequestProfile = vi.fn()
+const getProfiles = vi.fn()
 
 vi.mock('@/hermes', () => ({
+  STARTUP_REQUEST_TIMEOUT_MS: 100,
   getGlobalModelInfo: () => getGlobalModelInfo(),
   getGlobalModelOptions: () => getGlobalModelOptions(),
   getAuxiliaryModels: () => getAuxiliaryModels(),
@@ -34,7 +38,9 @@ vi.mock('@/hermes', () => ({
   setEnvVar: (key: string, value: string) => setEnvVar(key, value),
   getHermesConfigRecord: () => getHermesConfigRecord(),
   saveHermesConfig: (config: unknown) => saveHermesConfig(config),
-  saveMoaModels: (body: unknown) => saveMoaModels(body)
+  saveMoaModels: (body: unknown) => saveMoaModels(body),
+  setApiRequestProfile: (profile: null | string) => setApiRequestProfile(profile),
+  getProfiles: () => getProfiles()
 }))
 
 vi.mock('@/store/onboarding', () => ({
@@ -65,6 +71,8 @@ beforeEach(() => {
   getHermesConfigRecord.mockResolvedValue({ agent: { reasoning_effort: 'medium', service_tier: 'normal' } })
   saveHermesConfig.mockResolvedValue({ ok: true })
   saveMoaModels.mockResolvedValue({ ok: true })
+  setApiRequestProfile.mockReturnValue(undefined)
+  getProfiles.mockResolvedValue({ profiles: [] })
 })
 
 afterEach(() => {
@@ -74,8 +82,13 @@ afterEach(() => {
 
 async function renderModelSettings() {
   const { ModelSettings } = await import('./model-settings')
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
-  return render(<ModelSettings />)
+  return render(
+    <QueryClientProvider client={client}>
+      <ModelSettings />
+    </QueryClientProvider>
+  )
 }
 
 describe('ModelSettings', () => {
