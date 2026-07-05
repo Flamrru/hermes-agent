@@ -3432,6 +3432,45 @@ The Desktop package still reports version `0.17.0` even though the CLI reports
 Hermes Agent `v0.18.0`. Do not bump that package version blindly during update
 work; use `install-stamp.json` as the authoritative private build identity.
 
+## 2026-07-05 Fable / Claude Code policy-block fix
+
+Fable (`~/.hermes/profiles/fabulator`, model `claude-fable-5`) is not a
+separate runtime. Keep it on the normal Claude CLI adapter: Hermes system prompt
+via `--system-prompt`, tool-enabled calls via `ToolSearch` +
+`mcp__hermes__*`, follow-ups via `mode=resume` and normal
+`delta_messages=1`. Do not add Fable-specific provider routing or automatic
+Opus fallback unless the profile explicitly configures fallback providers.
+
+Observed failure: Claude Code can reject a Fable turn with Anthropic AUP text
+like "unable to respond ... Usage Policy" / "violative cyber content". Before
+the fix this classified as retryable `unknown`, so Hermes returned a generic
+API failure without appending an assistant message. The session then persisted
+as `user -> assistant -> user -> user...`, and the next turn's role-repair path
+merged user prompts into a larger, worse request.
+
+Current invariant:
+
+- `agent/error_classifier.py` classifies the Claude Code AUP wording as
+  `content_policy_blocked`, `retryable=False`, `should_fallback=True`.
+- `agent/conversation_loop.py` stores the visible terminal safety-block
+  response as an assistant message before persisting the session.
+- Fable's profile `SOUL.md` should allow small, bounded Hermes-tool
+  verification and Hermes-native orchestration while still forbidding broad
+  Fable-side execution, external sends, payments, and cron jobs. The profile
+  pins normal `delegate_task` children to Opus 4.8 and keeps browser-heavy work
+  on `browser_delegate` / OpenAI Codex GPT 5.5. This is a profile/config policy,
+  not a Fable-specific runtime fork: Fable remains the Claude CLI main model,
+  Hermes still owns tools, and child model selection stays in config instead
+  of being model-selectable per tool call.
+- If this area changes, rerun at least:
+
+```text
+.venv/bin/pytest -q tests/agent/test_error_classifier.py::TestClassifyApiError::test_claude_code_usage_policy_block_content_policy_blocked \
+  tests/run_agent/test_run_agent.py::TestRetryExhaustion::test_content_policy_exception_closes_turn_with_assistant
+.venv/bin/pytest -q tests/agent/test_error_classifier.py tests/run_agent/test_18028_content_policy_blocked.py tests/run_agent/test_run_agent.py::TestRetryExhaustion
+.venv/bin/pytest -q tests/agent/test_claude_cli_runtime.py
+```
+
 Status after this rollout:
 
 - Productive branch `codex/claude-cli-provider` is clean.

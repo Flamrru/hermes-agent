@@ -5619,6 +5619,36 @@ class TestRetryExhaustion:
         # exactly one API call, no empty-response retry loop.
         assert agent.client.chat.completions.create.call_count == 1
 
+    def test_content_policy_exception_closes_turn_with_assistant(self, agent):
+        """A provider safety exception must not leave user->user history.
+
+        Claude Code CLI/Fable can return a policy block before any assistant
+        message is materialized. Persisting only the user message causes the
+        next turn's role repair to merge prompts and resend a worse request.
+        """
+        self._setup_agent(agent)
+        policy_error = RuntimeError(
+            "Claude CLI request failed: API Error: Claude Code is unable to "
+            "respond to this request, which appears to violate our Usage "
+            "Policy. This request triggered restrictions on violative cyber "
+            "content and was blocked under Anthropic's Usage Policy."
+        )
+        agent.client.chat.completions.create.side_effect = policy_error
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("can you test tool use?")
+
+        assert result.get("completed") is False
+        assert result.get("failed") is True
+        assert "content_policy_blocked" in result.get("error", "")
+        assert agent.client.chat.completions.create.call_count == 1
+        assert result["messages"][-2]["role"] == "user"
+        assert result["messages"][-1]["role"] == "assistant"
+        assert "safety filter blocked" in result["messages"][-1]["content"]
+
     def test_api_error_returns_gracefully_after_retries(self, agent):
         """Exhausted retries on API errors must return error result, not crash."""
         self._setup_agent(agent)

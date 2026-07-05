@@ -352,6 +352,8 @@ _PROVIDER_POLICY_BLOCKED_PATTERNS = [
 #   • OpenAI moderation refusal ("violates our usage policies", with
 #     "usage policies" disambiguating from billing's "exceeded ... policy")
 #   • Anthropic safety refusal ("prompt was flagged by ... safety system")
+#   • Claude Code CLI/Anthropic AUP refusal ("unable to respond to this
+#     request... Usage Policy", including Fable routed through Claude CLI)
 #   • OpenAI Responses content filter
 _CONTENT_POLICY_BLOCKED_PATTERNS = [
     # OpenAI Codex (#18028) — message may arrive without an HTTP status
@@ -364,6 +366,12 @@ _CONTENT_POLICY_BLOCKED_PATTERNS = [
     # Anthropic safety system
     "prompt was flagged by our safety",
     "responses cannot be generated due to safety",
+    # Claude Code CLI / Anthropic AUP refusal. Keep all phrases narrow; these
+    # are copied from Claude Code's provider block text and avoid generic
+    # "usage policy" matching that could collide with billing/config errors.
+    "unable to respond to this request, which appears to violate our usage policy",
+    "triggered restrictions on violative cyber content",
+    "blocked under anthropic's usage policy",
     # Generic content-filter wording seen on Azure / OpenAI Responses.
     # ``content_filter`` (underscore) is the OpenAI-standard error/finish
     # token surfaced verbatim by their SDKs when a request is blocked.

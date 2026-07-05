@@ -649,6 +649,22 @@ class TestClassifyApiError:
         assert result.retryable is False
         assert result.should_fallback is True
 
+    def test_claude_code_usage_policy_block_content_policy_blocked(self):
+        # Claude Code CLI can surface Anthropic AUP refusals without an HTTP
+        # status. This must not fall into retryable unknown, especially for
+        # expensive Fable turns routed through Claude CLI.
+        e = Exception(
+            "Claude CLI request failed: API Error: Claude Code is unable to "
+            "respond to this request, which appears to violate our Usage "
+            "Policy (https://www.anthropic.com/legal/aup). This request "
+            "triggered restrictions on violative cyber content and was "
+            "blocked under Anthropic's Usage Policy."
+        )
+        result = classify_api_error(e, provider="anthropic", model="claude-fable-5")
+        assert result.reason == FailoverReason.content_policy_blocked
+        assert result.retryable is False
+        assert result.should_fallback is True
+
     def test_azure_content_filter_content_policy_blocked(self):
         # Azure OpenAI returns ``content_filter`` finish reason / error code
         # and ``ResponsibleAIPolicyViolation`` in error bodies — both narrow

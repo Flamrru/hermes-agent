@@ -707,6 +707,27 @@ _CONTENT_POLICY_RECOVERY_HINT = (
 )
 
 
+def _append_content_policy_blocked_assistant(
+    messages: List[Dict],
+    final_response: str,
+) -> None:
+    """Close a terminal safety-block turn with an assistant message.
+
+    Provider safety blocks can happen before a normal assistant response is
+    materialized. Persisting only the user message leaves the session tail as
+    ``user -> user`` on the next turn, so the role-repair path merges prompts
+    and resends a worse request. Store the visible terminal response as the
+    assistant turn so future turns resume from a valid transcript.
+    """
+    text = (final_response or "").strip()
+    if not text:
+        return
+    if messages and messages[-1].get("role") == "assistant":
+        if str(messages[-1].get("content") or "").strip() == text:
+            return
+    messages.append({"role": "assistant", "content": text})
+
+
 def _content_policy_blocked_result(
     messages: List[Dict],
     api_call_count: int,
@@ -2004,6 +2025,10 @@ def run_conversation(
                         f"{_CONTENT_POLICY_RECOVERY_HINT}"
                     )
 
+                    _append_content_policy_blocked_assistant(
+                        messages,
+                        _refusal_response,
+                    )
                     agent._cleanup_task_resources(effective_task_id)
                     agent._persist_session(messages, conversation_history)
                     return _content_policy_blocked_result(
@@ -4160,6 +4185,24 @@ def run_conversation(
                             force=True,
                         )
                     logger.error(f"{agent.log_prefix}Non-retryable client error: {api_error}")
+                    if classified.reason == FailoverReason.content_policy_blocked:
+                        _policy_response = (
+                            "⚠️  The model provider's safety filter blocked this request "
+                            "(not a Hermes/gateway failure).\n\n"
+                            f"Provider message: {_nonretryable_summary}\n\n"
+                            f"{_CONTENT_POLICY_RECOVERY_HINT}"
+                        )
+                        _append_content_policy_blocked_assistant(
+                            messages,
+                            _policy_response,
+                        )
+                        agent._persist_session(messages, conversation_history)
+                        return _content_policy_blocked_result(
+                            messages,
+                            api_call_count,
+                            final_response=_policy_response,
+                            error_detail=_nonretryable_summary,
+                        )
                     # Skip session persistence when the error is likely
                     # context-overflow related (status 400 + large session).
                     # Persisting the failed user message would make the
@@ -4173,19 +4216,6 @@ def run_conversation(
                         )
                     else:
                         agent._persist_session(messages, conversation_history)
-                    if classified.reason == FailoverReason.content_policy_blocked:
-                        _policy_response = (
-                            "⚠️  The model provider's safety filter blocked this request "
-                            "(not a Hermes/gateway failure).\n\n"
-                            f"Provider message: {_nonretryable_summary}\n\n"
-                            f"{_CONTENT_POLICY_RECOVERY_HINT}"
-                        )
-                        return _content_policy_blocked_result(
-                            messages,
-                            api_call_count,
-                            final_response=_policy_response,
-                            error_detail=_nonretryable_summary,
-                        )
                     return {
                         "final_response": _nonretryable_summary,
                         "messages": messages,
