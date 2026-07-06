@@ -913,6 +913,9 @@ def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, m
         mcp_path = Path(cmd[cmd.index("--mcp-config") + 1])
         captured["mcp"] = json.loads(mcp_path.read_text(encoding="utf-8"))
         captured["cmd"] = cmd
+        env = captured["mcp"]["mcpServers"]["hermes"]["env"]
+        tool_defs_path = Path(env["HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH"])
+        captured["tool_defs_payload"] = json.loads(tool_defs_path.read_text(encoding="utf-8"))
         return SimpleNamespace(
             returncode=0,
             stdout='{"type":"result","result":"ok","session_id":"sess-123"}\n',
@@ -934,13 +937,21 @@ def test_runtime_mcp_config_scopes_enabled_tools_and_session_context(tmp_path, m
         runtime.complete(
             model="sonnet",
             messages=[{"role": "user", "content": "Use a tool if needed."}],
-            tools=[],
+            tools=[
+                {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+                {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}},
+            ],
             user_task="audit task",
         )
 
     hermes_server = captured["mcp"]["mcpServers"]["hermes"]
     assert hermes_server["command"]
     assert hermes_server["args"][0].endswith("mcp_tools_serve.py")
+    assert "HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH" in hermes_server["env"]
+    assert [tool["name"] for tool in captured["tool_defs_payload"]["tools"]] == [
+        "read_file",
+        "write_file",
+    ]
     assert json.loads(hermes_server["env"]["HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS"]) == [
         "read_file",
         "write_file",

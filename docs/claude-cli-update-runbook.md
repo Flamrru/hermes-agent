@@ -58,6 +58,12 @@ the detailed chronology below, but do not duplicate it here.
   and the parent-tool proxy routes actual execution back into the live
   `AIAgent` so callbacks, approvals, guardrails, checkpoints, `todo`,
   `clarify`, `delegate_task`, memory, and tool progress stay native Hermes.
+- Claude CLI MCP bridge parity includes external Hermes MCP tools. The bridge
+  process receives the exact parent-agent tool schema snapshot via
+  `HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH`, so tools registered in the Gateway
+  process (for example `mcp_recraft_*`) appear to Claude Code as
+  `mcp__hermes__mcp_recraft_*` without a second bridge-local OAuth/MCP
+  handshake. Tool execution still goes back through the parent-tool proxy.
 - The Claude CLI system-prompt layer must name the exact structured MCP tool
   names (`mcp__hermes__terminal`, `mcp__hermes__read_file`, etc.). Do not rely
   on natural labels such as "bash", "terminal", or "Hermes Bash"; Claude Code

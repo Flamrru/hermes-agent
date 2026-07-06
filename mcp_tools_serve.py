@@ -59,23 +59,72 @@ def _load_disabled_toolsets() -> list[str] | None:
     return _load_json_string_list_env("HERMES_CLAUDE_CLI_MCP_DISABLED_TOOLSETS")
 
 
+def _load_parent_tool_definitions() -> list[dict[str, Any]] | None:
+    """Load the exact Hermes tool schemas captured by the parent agent.
+
+    The Claude CLI bridge runs in its own short-lived Python process.  External
+    MCP tools are registered in the parent Gateway/agent process during normal
+    Hermes startup, so recomputing the catalog here can drop tools such as
+    ``mcp_recraft_*`` unless this subprocess performs its own MCP handshake.
+    Prefer the parent-provided schema snapshot: execution still routes back
+    through the parent tool proxy, while Claude Code sees the same tool surface
+    Hermes assembled for the turn.
+    """
+    path = os.getenv("HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH", "").strip()
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception as exc:
+        logger.warning("Could not load parent Hermes tool definitions from %s: %s", path, exc)
+        return None
+
+    if isinstance(raw, dict):
+        raw_items = raw.get("tools")
+    else:
+        raw_items = raw
+    if not isinstance(raw_items, list):
+        logger.warning("Parent Hermes tool definition file %s did not contain a list", path)
+        return None
+
+    tools: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        tools.append(fn)
+    return tools
+
+
 def _mcp_tool_definitions() -> list[dict[str, Any]]:
     from model_tools import get_tool_definitions
 
     enabled_names = _load_enabled_tool_names()
     enabled_toolsets = _load_enabled_toolsets()
     disabled_toolsets = _load_disabled_toolsets()
-    if enabled_toolsets is not None or disabled_toolsets is not None:
-        tool_defs = get_tool_definitions(
-            enabled_toolsets=enabled_toolsets,
-            disabled_toolsets=disabled_toolsets,
-            quiet_mode=True,
-        )
+    parent_tool_defs = _load_parent_tool_definitions()
+    if parent_tool_defs is not None:
+        tool_defs = parent_tool_defs
     else:
-        tool_defs = get_tool_definitions(quiet_mode=True)
+        if enabled_toolsets is not None or disabled_toolsets is not None:
+            tool_defs = get_tool_definitions(
+                enabled_toolsets=enabled_toolsets,
+                disabled_toolsets=disabled_toolsets,
+                quiet_mode=True,
+            )
+        else:
+            tool_defs = get_tool_definitions(quiet_mode=True)
     result: list[dict[str, Any]] = []
     for tool_def in tool_defs:
         fn = tool_def.get("function") if isinstance(tool_def, dict) else None
+        if fn is None and isinstance(tool_def, dict) and isinstance(tool_def.get("name"), str):
+            fn = tool_def
         if not isinstance(fn, dict):
             continue
         name = fn.get("name")

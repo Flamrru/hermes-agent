@@ -1191,6 +1191,27 @@ def _stable_tool_names(tool_names: Iterable[str]) -> list[str]:
     return sorted({str(name) for name in tool_names if isinstance(name, str) and name})
 
 
+def _mcp_bridge_tool_schema_snapshot(
+    tools: list[dict[str, Any]] | None,
+    tool_names: Iterable[str],
+) -> list[dict[str, Any]]:
+    enabled_names = set(_stable_tool_names(tool_names))
+    snapshot: list[dict[str, Any]] = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        if enabled_names and name not in enabled_names:
+            continue
+        snapshot.append(fn)
+    return snapshot
+
+
 def _short_hash(value: Any) -> str:
     text = str(value or "")
     return text[:12] if text else ""
@@ -1399,6 +1420,7 @@ class ClaudeCliRuntime:
             resume_session_id=resume_session_id,
             fresh_session_id=fresh_session_id,
             tool_names=tool_names,
+            tool_defs=tools,
             user_task=user_task,
             stream_callback=stream_callback,
             tool_progress_callback=tool_progress_callback,
@@ -1441,6 +1463,7 @@ class ClaudeCliRuntime:
                 resume_session_id=None,
                 fresh_session_id=retry_session_id,
                 tool_names=tool_names,
+                tool_defs=tools,
                 user_task=user_task,
                 stream_callback=stream_callback,
                 tool_progress_callback=tool_progress_callback,
@@ -1861,6 +1884,7 @@ class ClaudeCliRuntime:
         resume_session_id: str | None,
         fresh_session_id: str | None,
         tool_names: list[str],
+        tool_defs: list[dict[str, Any]] | None,
         user_task: str | None,
         stream_callback: Any,
         tool_progress_callback: Any = None,
@@ -1876,6 +1900,7 @@ class ClaudeCliRuntime:
                 self._write_mcp_config(
                     tmp_path,
                     tool_names,
+                    tool_defs=tool_defs,
                     user_task=user_task,
                     progress_path=progress_path,
                     parent_tool_proxy_url=parent_tool_proxy_url,
@@ -2361,6 +2386,7 @@ class ClaudeCliRuntime:
         tmp_path: Path,
         tool_names: list[str],
         *,
+        tool_defs: list[dict[str, Any]] | None = None,
         user_task: str | None,
         progress_path: Path | None = None,
         parent_tool_proxy_url: str | None = None,
@@ -2374,6 +2400,14 @@ class ClaudeCliRuntime:
             "HERMES_CLAUDE_CLI_MCP_TASK_ID": self.task_id,
             "HERMES_CLAUDE_CLI_MCP_USER_TASK": user_task or "",
         }
+        schema_snapshot = _mcp_bridge_tool_schema_snapshot(tool_defs, tool_names)
+        if schema_snapshot:
+            tool_defs_path = tmp_path / "tool-defs.json"
+            tool_defs_path.write_text(
+                json.dumps({"tools": schema_snapshot}, ensure_ascii=False, sort_keys=True),
+                encoding="utf-8",
+            )
+            env["HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH"] = str(tool_defs_path)
         if self.enabled_toolsets is not None:
             env["HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLSETS"] = json.dumps(self.enabled_toolsets)
         if self.disabled_toolsets is not None:

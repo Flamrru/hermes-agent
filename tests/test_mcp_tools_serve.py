@@ -68,6 +68,35 @@ def test_mcp_tool_definitions_pass_toolset_scope(monkeypatch):
     }
 
 
+def test_mcp_tool_definitions_prefers_parent_schema_file(monkeypatch, tmp_path):
+    schema_path = tmp_path / "tool-defs.json"
+    schema_path.write_text(
+        json.dumps(
+            {
+                "tools": [
+                    {"name": "read_file", "description": "", "parameters": {"type": "object"}},
+                    {"name": "mcp_recraft_list_styles", "description": "", "parameters": {"type": "object"}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_get_tool_definitions(**_kwargs):
+        raise AssertionError("parent schema snapshot should be used")
+
+    monkeypatch.setattr("model_tools.get_tool_definitions", fail_get_tool_definitions)
+    monkeypatch.setenv("HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH", str(schema_path))
+    monkeypatch.setenv(
+        "HERMES_CLAUDE_CLI_MCP_ENABLED_TOOLS",
+        json.dumps(["read_file", "mcp_recraft_list_styles"]),
+    )
+
+    tools = mcp_tools_serve._mcp_tool_definitions()
+
+    assert [tool["name"] for tool in tools] == ["read_file", "mcp_recraft_list_styles"]
+
+
 def test_mcp_memory_tool_uses_profile_memory_store(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(
