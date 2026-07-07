@@ -3,10 +3,11 @@ import { type ChatMessage, chatMessageText } from '@/lib/chat-messages'
 import { normalizePersonalityValue } from '@/lib/chat-runtime'
 import { embeddedImageUrls, textWithoutEmbeddedImages } from '@/lib/embedded-images'
 import { requestDesktopOnboarding } from '@/store/onboarding'
-import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
+import { $activeGatewayProfile, $profiles, normalizeProfileKey, refreshProfiles } from '@/store/profile'
 import {
   $currentCwd,
   $sessions,
+  getRememberedSessionProfile,
   setCurrentBranch,
   setCurrentCwd,
   setCurrentFastMode,
@@ -205,6 +206,27 @@ function upsertResolvedSession(session: SessionInfo, storedSessionId: string) {
   ])
 }
 
+async function profileCandidatesForSession(storedSessionId: string): Promise<string[]> {
+  let profiles = $profiles.get()
+
+  if (profiles.length === 0) {
+    try {
+      profiles = await refreshProfiles()
+    } catch {
+      profiles = $profiles.get()
+    }
+  }
+
+  const candidates = [
+    getRememberedSessionProfile(storedSessionId),
+    normalizeProfileKey($activeGatewayProfile.get()),
+    'default',
+    ...profiles.map(profile => normalizeProfileKey(profile.name))
+  ]
+
+  return [...new Set(candidates.filter((profile): profile is string => Boolean(profile)))]
+}
+
 export async function resolveStoredSession(storedSessionId: string): Promise<SessionInfo | undefined> {
   const cached = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
 
@@ -212,32 +234,17 @@ export async function resolveStoredSession(storedSessionId: string): Promise<Ses
     return cached
   }
 
-  // Direct by-id on the live backend — one row lookup, no list scan. Covers
-  // single-profile users and any id on the active profile (e.g. an old session
-  // past the sidebar's recent window). 404 just means it's not on this profile.
-  try {
-    const session = await getSession(storedSessionId)
-
-    upsertResolvedSession(session, storedSessionId)
-
-    return session
-  } catch {
-    // Not on the active profile — fall through to the cross-profile probe.
-  }
-
-  // Multi-profile only: probe each other profile by id (still one cheap lookup
-  // each) rather than pulling every profile's recent sessions. The first hit
-  // carries its owning `profile`, which routes the resume to the right backend.
-  const activeKey = normalizeProfileKey($activeGatewayProfile.get())
-
-  const otherProfiles = $profiles
-    .get()
-    .map(profile => normalizeProfileKey(profile.name))
-    .filter(key => key !== activeKey)
-
-  for (const profile of otherProfiles) {
+  // Multi-profile resume must resolve the owning profile before any REST
+  // transcript fetch or gateway resume. The route only carries the stored id,
+  // and no-profile API reads hit the desktop primary backend, not necessarily
+  // the currently selected profile.
+  for (const profile of await profileCandidatesForSession(storedSessionId)) {
     try {
       const session = await getSession(storedSessionId, profile)
+
+      if (!session) {
+        continue
+      }
 
       upsertResolvedSession(session, storedSessionId)
 
@@ -245,6 +252,23 @@ export async function resolveStoredSession(storedSessionId: string): Promise<Ses
     } catch {
       // Not on this profile; try the next.
     }
+  }
+
+  // Legacy/single-profile fallback for older backends or installs whose
+  // profile list is unavailable. A hit here may not carry `profile`, so callers
+  // treat it as "stay on the current gateway".
+  try {
+    const session = await getSession(storedSessionId)
+
+    if (!session) {
+      return undefined
+    }
+
+    upsertResolvedSession(session, storedSessionId)
+
+    return session
+  } catch {
+    // Not on the primary backend either.
   }
 
   return undefined

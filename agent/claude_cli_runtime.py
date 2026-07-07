@@ -63,6 +63,11 @@ _CLAUDE_CLI_CONTEXT_PROBE_MIN_JSONL_BYTES = 256 * 1024
 _CLAUDE_CLI_CONTEXT_PROBE_TIMEOUT_SECONDS = 5.0
 _CLAUDE_CLI_1M_SUFFIX = "[1m]"
 _CLAUDE_CLI_1M_OPUS_PATTERN = re.compile(r"^claude-opus-4-(?:6|7|8)$", re.IGNORECASE)
+_CLAUDE_CLI_AUP_BLOCK_MARKERS = (
+    "unable to respond",
+    "blocked under anthropic's usage policy",
+    "violative cyber content",
+)
 _CLAUDE_CLI_COMPACT_TEXT_PREFIX = (
     "This session is being continued from a previous conversation that ran out of context"
 )
@@ -329,6 +334,17 @@ def _maybe_enable_claude_cli_1m_context(name: str) -> str:
     if _CLAUDE_CLI_1M_OPUS_PATTERN.match(name):
         return f"{name}{_CLAUDE_CLI_1M_SUFFIX}"
     return name
+
+
+def _is_claude_cli_fable_model(model: str | None) -> bool:
+    return str(model or "").lower().startswith("claude-fable-")
+
+
+def _looks_like_claude_cli_aup_block(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    if "claude cli request failed" not in text:
+        return False
+    return "usage policy" in text and any(marker in text for marker in _CLAUDE_CLI_AUP_BLOCK_MARKERS)
 
 
 def _is_truthy_event_flag(value: Any) -> bool:
@@ -1337,6 +1353,20 @@ class ClaudeCliRuntime:
             and binding.get("runtime_contract_version") == _RUNTIME_CONTRACT_VERSION
             and len(request_messages) > sent_count
         )
+        fable_model = _is_claude_cli_fable_model(normalized_model)
+        fable_tool_resume_disabled = bool(can_resume and fable_model and tool_names)
+        if fable_tool_resume_disabled:
+            can_resume = False
+            fresh_reason = "fable_tool_resume_disabled"
+            logger.info(
+                "Claude CLI Fable tool-enabled resume disabled; using fresh session "
+                "to avoid Claude Code ToolSearch/MCP AUP false positives "
+                "session_id=%s session_key=%s tools=%d",
+                binding_session_id,
+                self.session_key,
+                len(tool_names),
+            )
+        fork_session_on_resume = bool(can_resume and fable_model)
         if can_resume:
             prompt_messages = self._trim_resume_delta(request_messages[sent_count:])
             resume_session_id = binding_session_id
@@ -1370,7 +1400,7 @@ class ClaudeCliRuntime:
             "cli_effort=%s context_parts=%s binding_context_parts=%s "
             "context_part_changes=%s system_messages=%d system_chars=%d "
             "tool_defs=%d tool_schema_hash=%s tool_names_hash=%s binding_tool_names_hash=%s "
-            "tool_names_changed=%s binding_stale=%s cwd=%s command=%s args_hash=%s",
+            "tool_names_changed=%s binding_stale=%s fork_session=%s cwd=%s command=%s args_hash=%s",
             "resume" if can_resume else "fresh",
             normalized_model,
             len(request_messages),
@@ -1407,27 +1437,80 @@ class ClaudeCliRuntime:
             _short_hash(binding_tool_names_hash),
             tool_names_changed,
             binding_has_stale_marker,
+            fork_session_on_resume,
             self.cwd,
             self.command,
             _short_hash(context_hash_parts["args"]),
         )
-        output, session_id = self._run_prompt(
-            prompt_text,
-            model=normalized_model,
-            effort=cli_effort,
-            system_text=system_text,
-            timeout_seconds=_timeout_seconds(timeout),
-            resume_session_id=resume_session_id,
-            fresh_session_id=fresh_session_id,
-            tool_names=tool_names,
-            tool_defs=tools,
-            user_task=user_task,
-            stream_callback=stream_callback,
-            tool_progress_callback=tool_progress_callback,
-            parent_tool_proxy_url=parent_tool_proxy_url,
-            parent_tool_proxy_token=parent_tool_proxy_token,
-            input_format=input_format,
-        )
+        try:
+            output, session_id = self._run_prompt(
+                prompt_text,
+                model=normalized_model,
+                effort=cli_effort,
+                system_text=system_text,
+                timeout_seconds=_timeout_seconds(timeout),
+                resume_session_id=resume_session_id,
+                fresh_session_id=fresh_session_id,
+                tool_names=tool_names,
+                tool_defs=tools,
+                user_task=user_task,
+                stream_callback=None if fork_session_on_resume else stream_callback,
+                tool_progress_callback=tool_progress_callback,
+                parent_tool_proxy_url=parent_tool_proxy_url,
+                parent_tool_proxy_token=parent_tool_proxy_token,
+                input_format=input_format,
+                fork_session_on_resume=fork_session_on_resume,
+            )
+        except RuntimeError as exc:
+            if not (
+                resume_session_id
+                and _is_claude_cli_fable_model(normalized_model)
+                and _looks_like_claude_cli_aup_block(exc)
+            ):
+                raise
+            logger.warning(
+                "Claude CLI Fable resume hit Anthropic Usage Policy block; discarding "
+                "resume binding and retrying once fresh session_id=%s session_key=%s",
+                resume_session_id,
+                self.session_key,
+            )
+            self._delete_binding()
+            retry_prompt_text, retry_input_format, retry_prompt_chars, retry_cli_images = _prepare_claude_cli_input(
+                request_messages,
+                self.cwd,
+            )
+            retry_session_id = str(uuid.uuid4())
+            logger.info(
+                "Claude CLI Fable policy-block resume retry: model=%s messages=%d "
+                "prompt_chars=%d input_format=%s tools=%d old_session_id=%s "
+                "requested_session_id=%s cli_images=%d",
+                normalized_model,
+                len(request_messages),
+                retry_prompt_chars,
+                retry_input_format,
+                len(tool_names),
+                resume_session_id,
+                retry_session_id,
+                retry_cli_images,
+            )
+            output, session_id = self._run_prompt(
+                retry_prompt_text,
+                model=normalized_model,
+                effort=cli_effort,
+                system_text=_system_prompt_text(request_messages, tool_names=tool_names),
+                timeout_seconds=_timeout_seconds(timeout),
+                resume_session_id=None,
+                fresh_session_id=retry_session_id,
+                tool_names=tool_names,
+                tool_defs=tools,
+                user_task=user_task,
+                stream_callback=stream_callback,
+                tool_progress_callback=tool_progress_callback,
+                parent_tool_proxy_url=parent_tool_proxy_url,
+                parent_tool_proxy_token=parent_tool_proxy_token,
+                input_format=retry_input_format,
+                fork_session_on_resume=False,
+            )
         if isinstance(output, dict) and output.get("visible_tool_poison"):
             logger.warning(
                 "Claude CLI emitted visible tool-simulation artifact; discarding session "
@@ -1470,6 +1553,7 @@ class ClaudeCliRuntime:
                 parent_tool_proxy_url=parent_tool_proxy_url,
                 parent_tool_proxy_token=parent_tool_proxy_token,
                 input_format=retry_input_format,
+                fork_session_on_resume=False,
             )
             if isinstance(output, dict) and output.get("visible_tool_poison"):
                 self._delete_binding()
@@ -1478,6 +1562,7 @@ class ClaudeCliRuntime:
                     "Hermes MCP tool calls"
                 )
         session_has_stale_marker = self._session_jsonl_has_stale_marker(session_id or "")
+        self._log_internal_tool_events(output, model=normalized_model, session_id=session_id)
         if session_id and not session_has_stale_marker:
             self._save_binding(
                 {
@@ -1535,6 +1620,46 @@ class ClaudeCliRuntime:
             session_has_stale_marker,
         )
         return self._to_openai_response(output, model=normalized_model)
+
+    def _log_internal_tool_events(
+        self,
+        output: dict[str, Any],
+        *,
+        model: str | None,
+        session_id: str | None,
+    ) -> None:
+        events = output.get("internal_tool_events") if isinstance(output, dict) else None
+        if not isinstance(events, list) or not events:
+            return
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            kind = str(event.get("kind") or "")
+            tool_name = str(event.get("tool_name") or "")
+            tool_call_id = str(event.get("tool_call_id") or "")
+            if kind == "tool_call":
+                logger.info(
+                    "Claude CLI Hermes MCP tool_call: model=%s hermes_session_id=%s "
+                    "claude_session_id=%s tool=%s tool_call_id=%s",
+                    model or "",
+                    self.hermes_session_id,
+                    session_id or "",
+                    tool_name,
+                    tool_call_id,
+                )
+            elif kind == "tool_result":
+                content = event.get("content")
+                logger.info(
+                    "Claude CLI Hermes MCP tool_result: model=%s hermes_session_id=%s "
+                    "claude_session_id=%s tool=%s tool_call_id=%s is_error=%s content_chars=%d",
+                    model or "",
+                    self.hermes_session_id,
+                    session_id or "",
+                    tool_name,
+                    tool_call_id,
+                    bool(event.get("is_error")),
+                    len(str(content or "")),
+                )
 
     def _fresh_reason(
         self,
@@ -1891,6 +2016,7 @@ class ClaudeCliRuntime:
         parent_tool_proxy_url: str | None = None,
         parent_tool_proxy_token: str | None = None,
         input_format: str = "text",
+        fork_session_on_resume: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         with tempfile.TemporaryDirectory(prefix="hermes-claude-cli-") as tmpdir:
             tmp_path = Path(tmpdir)
@@ -1918,6 +2044,7 @@ class ClaudeCliRuntime:
                 resume_session_id=resume_session_id,
                 fresh_session_id=fresh_session_id,
                 input_format=input_format,
+                fork_session_on_resume=fork_session_on_resume,
             )
             stop_progress = threading.Event()
             progress_thread = None
@@ -2440,6 +2567,7 @@ class ClaudeCliRuntime:
         resume_session_id: str | None,
         fresh_session_id: str | None,
         input_format: str = "text",
+        fork_session_on_resume: bool = False,
     ) -> list[str]:
         command = [self.command, *self.args]
         command = self._ensure_flag_value(command, "--output-format", "stream-json")
@@ -2450,6 +2578,7 @@ class ClaudeCliRuntime:
         command = self._ensure_flag(command, "--verbose")
         command = self._ensure_flag_value(command, "--setting-sources", "user")
         command = self._remove_flag_value(command, "--tools")
+        command = self._remove_flag(command, "--fork-session")
         command = self._ensure_flag(command, "--disable-slash-commands")
         command = self._ensure_flag_value(command, "--model", model)
         if effort is not None:
@@ -2475,6 +2604,8 @@ class ClaudeCliRuntime:
             command = self._ensure_flag_value(command, "--system-prompt", system_text)
         if resume_session_id:
             command = self._ensure_flag_value(command, "--resume", resume_session_id)
+            if fork_session_on_resume:
+                command = self._ensure_flag(command, "--fork-session")
         elif fresh_session_id:
             command = self._ensure_flag_value(command, "--session-id", fresh_session_id)
         if "-p" not in command and "--print" not in command:

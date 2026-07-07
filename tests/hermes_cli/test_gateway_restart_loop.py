@@ -380,6 +380,96 @@ class TestTerminalToolGatewayLifecycleGuard:
         assert result["exit_code"] == 0
         assert calls == ["systemctl restart hermes-gateway"]
 
+    @pytest.mark.parametrize("cmd", [
+        "cd /tmp && hermes chat -q 'generate one image'",
+        "uv run hermes -p default chat -q 'generate one image'",
+        "python -m hermes_cli.main chat -q 'generate one image'",
+        "hermes -z 'generate one image'",
+        "hermes --oneshot='generate one image'",
+    ])
+    def test_blocks_nested_hermes_agent_commands_inside_gateway(self, monkeypatch, cmd):
+        import tools.terminal_tool as tt
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command=cmd, force=True))
+
+        assert result["exit_code"] == 1
+        assert "nested `hermes chat`" in result["error"]
+
+    def test_blocks_script_that_spawns_nested_hermes_chat_inside_gateway(self, monkeypatch, tmp_path):
+        import tools.terminal_tool as tt
+        script = tmp_path / "run_explore.sh"
+        script.write_text(
+            "#!/bin/bash\n"
+            "instr='generate image'\n"
+            "raw=\"$(cd /tmp && hermes chat -q \"$instr\" -Q 2>&1)\"\n"
+            "echo \"$raw\"\n"
+        )
+        self._patch_env(monkeypatch, self._make_fake_env(), inside_gateway=True)
+
+        result = json.loads(tt.terminal_tool(command=f"bash {script}", force=True))
+
+        assert result["exit_code"] == 1
+        assert str(script) in result["error"]
+
+    def test_allows_hermes_diagnostics_inside_gateway(self, monkeypatch):
+        """Diagnostics should remain available; only nested agent sessions are blocked."""
+        import tools.terminal_tool as tt
+
+        calls = []
+
+        class _FakeEnv:
+            env = {}
+            def execute(self, command, **kwargs):
+                calls.append(command)
+                return {"output": "diagnostic ok", "returncode": 0}
+
+        self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=True)
+        monkeypatch.setattr(tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True})
+
+        result = json.loads(tt.terminal_tool(command="hermes mcp test recraft"))
+
+        assert result["exit_code"] == 0
+        assert calls == ["hermes mcp test recraft"]
+
+    def test_allows_safe_commands_that_only_mention_hermes_chat(self, monkeypatch):
+        import tools.terminal_tool as tt
+
+        calls = []
+
+        class _FakeEnv:
+            env = {}
+            def execute(self, command, **kwargs):
+                calls.append(command)
+                return {"output": "mentioned only", "returncode": 0}
+
+        self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=True)
+        monkeypatch.setattr(tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True})
+
+        result = json.loads(tt.terminal_tool(command="echo 'try hermes chat --help'"))
+
+        assert result["exit_code"] == 0
+        assert calls == ["echo 'try hermes chat --help'"]
+
+    def test_nested_hermes_agent_guard_inactive_outside_gateway(self, monkeypatch):
+        import tools.terminal_tool as tt
+
+        calls = []
+
+        class _FakeEnv:
+            env = {}
+            def execute(self, command, **kwargs):
+                calls.append(command)
+                return {"output": "ok", "returncode": 0}
+
+        self._patch_env(monkeypatch, _FakeEnv(), inside_gateway=False)
+        monkeypatch.setattr(tt, "_check_all_guards", lambda cmd, env, **kwargs: {"approved": True})
+
+        result = json.loads(tt.terminal_tool(command="hermes chat -q 'ok'"))
+
+        assert result["exit_code"] == 0
+        assert calls == ["hermes chat -q 'ok'"]
+
 
 # ---------------------------------------------------------------------------
 # cron.lifecycle_guard module — the shared checker create_job/CLI/terminal use

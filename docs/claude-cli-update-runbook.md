@@ -11,7 +11,7 @@ The goal is:
 
 ## Current State Snapshot
 
-Last curated update: 2026-07-04, branch `codex/claude-cli-provider`.
+Last curated update: 2026-07-06, branch `codex/claude-cli-provider`.
 
 Use this section first after compaction or when another agent takes over. Keep
 the detailed chronology below, but do not duplicate it here.
@@ -45,9 +45,29 @@ the detailed chronology below, but do not duplicate it here.
   token values. If a plain shell `claude auth status` says `loggedIn: false`,
   do not conclude Hermes is broken until the profile `.env` token path and a
   gateway smoke have been checked.
+- Secondary Claude account profile: `claude2` is a cloned profile at
+  `~/.hermes/profiles/claude2/` for a second Claude subscription/setup-token
+  account. It intentionally has its own `.env`, `state.db`, Claude-CLI resume
+  bindings, sessions, memories, logs, and config surface. The profile `.env`
+  should contain `ANTHROPIC_TOKEN` for the second account and keep
+  `ANTHROPIC_API_KEY` blank; never print the token. Desktop can reach it through
+  the profile switcher/global remote routing, and CLI access works with
+  `hermes --profile claude2 ...` or the local `claude2` alias. Keep the
+  `claude2` gateway stopped unless platform/channel secrets are deliberately
+  separated, otherwise cloned Telegram/WhatsApp/Kanban settings can conflict
+  with the default gateway.
 - Main Claude turns are routed through Claude CLI as a provider adapter:
   Hermes system prompt via `--system-prompt`, Hermes tools through MCP,
   follow-ups through `--resume`, normal follow-ups with `delta_messages=1`.
+  Exception: `claude-fable-*` turns stay text-only at the Claude CLI boundary.
+  Hermes suppresses direct Fable tool schemas, so Fable follow-ups can keep
+  using Claude CLI `--resume` together with `--fork-session` and `tools=0`.
+  When the current user turn clearly needs file/shell/browser/web work, Hermes
+  first spawns an internal Opus tool worker with the normal Hermes MCP tools,
+  injects that worker's concise report into the current API-only user message,
+  and then asks Fable to answer from the report. This avoids the fragile
+  Fable + ToolSearch/MCP + resume/fork path that repeatedly false-blocks as
+  cyber before the model makes any real tool call.
   For tool-enabled MCP calls, do **not** pass `--tools ""`: Claude Code
   2.1.168 treats that as disabling MCP tools too and will simulate tool text.
   Instead, pass `--tools ToolSearch` plus `--strict-mcp-config` and
@@ -58,6 +78,16 @@ the detailed chronology below, but do not duplicate it here.
   and the parent-tool proxy routes actual execution back into the live
   `AIAgent` so callbacks, approvals, guardrails, checkpoints, `todo`,
   `clarify`, `delegate_task`, memory, and tool progress stay native Hermes.
+- Model-controlled terminal commands inside the Gateway must not spawn nested
+  `hermes chat` / `hermes -z` sessions to call Hermes tools. That creates a
+  second unmanaged Hermes/Claude CLI session, bypasses the active turn's
+  context/tool-progress/memory ownership, and can spam external MCP sessions
+  such as Recraft. `tools/terminal_tool.py` blocks this only on the
+  model-controlled terminal path when `_HERMES_GATEWAY=1`; native Hermes
+  internals such as Kanban workers may still spawn their own scoped
+  `hermes -p <profile> chat -q ...` subprocesses outside the terminal tool.
+  For image variants, call the structured Hermes MCP tool directly in the
+  active turn, or use `delegate_task`/`browser_delegate` for subwork.
 - Claude CLI MCP bridge parity includes external Hermes MCP tools. The bridge
   process receives the exact parent-agent tool schema snapshot via
   `HERMES_CLAUDE_CLI_MCP_TOOL_DEFS_PATH`, so tools registered in the Gateway
@@ -3443,9 +3473,13 @@ work; use `install-stamp.json` as the authoritative private build identity.
 Fable (`~/.hermes/profiles/fabulator`, model `claude-fable-5`) is not a
 separate runtime. Keep it on the normal Claude CLI adapter: Hermes system prompt
 via `--system-prompt`, tool-enabled calls via `ToolSearch` +
-`mcp__hermes__*`, follow-ups via `mode=resume` and normal
-`delta_messages=1`. Do not add Fable-specific provider routing or automatic
-Opus fallback unless the profile explicitly configures fallback providers.
+`mcp__hermes__*`, with Hermes still owning tools and memory. Do not add
+Fable-specific provider routing or automatic Opus fallback unless the profile
+explicitly configures fallback providers. Runtime exception: Fable follow-ups
+must not use plain Claude CLI `--resume` until Claude Code's false AUP behavior
+is fixed; Hermes should resume with `--fork-session` so Claude Code continues
+from the previous transcript with a new session ID instead of replaying the
+full Hermes history.
 
 Observed failure: Claude Code can reject a Fable turn with Anthropic AUP text
 like "unable to respond ... Usage Policy" / "violative cyber content". Before
@@ -3488,3 +3522,94 @@ Status after this rollout:
   upstream.
 - Default and `chief_of_staff` gateways are running after restart.
 - MacBook Desktop was rebuilt and redeployed from the validated private head.
+
+## 2026-07-06 - `claude2` Secondary Claude Account Profile
+
+`claude2` was created with `hermes profile create claude2 --clone-from default`
+to run the same Hermes/Claude-CLI stack against a second Claude subscription
+account while keeping all persisted state profile-scoped.
+
+Current invariant:
+
+- The second account token lives only in `~/.hermes/profiles/claude2/.env` as
+  `ANTHROPIC_TOKEN`; `ANTHROPIC_API_KEY` should stay blank for this profile.
+- Direct Claude Code token mapping and Hermes routing were validated:
+  `hermes --profile claude2 chat -q "Antworte exakt mit: claude2-ok"` returned
+  `claude2-ok`.
+- MacBook Desktop profile routing was validated: TUI session
+  `20260706_152135_0d8b47` wrote to the `claude2` state DB, not to `default`.
+- Do not start a separate long-lived `claude2` gateway unless the profile's
+  external platform/channel secrets are intentionally separated. For Desktop
+  use, the profile switcher/global remote path is enough.
+
+Follow-up Fable observation in `claude2`:
+
+- Opus turns in `20260706_152135_0d8b47` worked normally.
+- After switching that chat to `claude-fable-5`, one short follow-up worked,
+  then the next benign follow-up (`und jetzt?`) was rejected by Claude Code's
+  Anthropic Usage Policy filter and stored as a visible safety-block assistant
+  message.
+- A fresh Fable TUI session (`20260706_152509_831857`) also answered once, then
+  a benign resume follow-up (`bist du immer noch da?`) hit the same provider
+  safety block.
+- This means the 2026-07-05 policy-block persistence fix is live: Hermes
+  classifies the provider error as `content_policy_blocked` and appends an
+  assistant message, so the session does not degrade into `user -> user` role
+  alternation. It does **not** mean Hermes has solved Claude Code/Fable's false
+  positive itself.
+- Current suspected trigger is Fable through Claude CLI `--resume` after either
+  a tool-bearing turn or an in-place model switch/role repair. This is not
+  `claude2` auth, gateway, Desktop, or profile-routing failure.
+- Runtime mitigation added after this finding: Fable resumes stay tool-less.
+  Hermes suppresses direct Fable tool schemas in `build_api_kwargs`, appends a
+  short Fable system policy, and keeps follow-ups on Claude CLI `--resume`
+  plus `--fork-session` with the efficient delta prompt (`delta_messages=1`).
+  For obvious tool turns, `agent/fable_tool_router.py` spawns an internal Opus
+  child agent with the normal Hermes MCP tools, captures its concise report,
+  injects that report into the current API-only user message, and then lets
+  Fable produce the final answer without seeing or executing tool schemas.
+  This preserves the Claude-Code resume/cache path for Fable text while moving
+  fragile MCP execution to Opus. If a tool-less fork-resume still returns the
+  AUP block, Hermes deletes only that Claude-CLI binding and retries once fresh
+  as a last resort. Because that first fork-resume can emit transient
+  refusal/error text before the successful fresh recovery, Hermes suppresses
+  live text streaming for the risky Fable resume attempt and only streams the
+  recovery/final response. Claude-CLI Hermes MCP tool calls/results are logged
+  as individual `tool_call` / `tool_result` events with tool names and IDs but
+  without arguments or result bodies.
+- Regression coverage:
+  `tests/agent/test_fable_tool_router.py`,
+  `tests/agent/test_claude_cli_runtime.py::test_runtime_fable_toolless_resume_uses_fork_session_delta`,
+  `tests/agent/test_claude_cli_runtime.py::test_runtime_fable_tool_enabled_followup_uses_fresh_session`,
+  `tests/agent/test_claude_cli_runtime.py::test_runtime_fable_fork_resume_policy_block_retries_once_fresh`
+  and
+  `tests/agent/test_claude_cli_runtime.py::test_runtime_non_fable_resume_policy_block_is_not_retried`.
+
+## 2026-07-06 - Nested `hermes chat` Guard for Agent Terminal Runs
+
+Observed failure: during Recraft logo exploration, the active Hermes agent
+wrote `run_explore.sh` that generated each image variant by running
+`hermes chat -q ...` from the terminal. That made one fresh Hermes/Claude CLI
+session per variant under `/private/tmp` and one Recraft MCP handshake per
+variant. The actual Recraft MCP bridge worked, but the orchestration was wrong:
+it bypassed the active Gateway turn's session/context/tool-progress/memory
+ownership and produced noisy Claude/Recraft session churn.
+
+Current invariant:
+
+- Inside a live Gateway (`_HERMES_GATEWAY=1`), model-controlled `terminal`
+  commands must not start nested Hermes agent sessions with `hermes chat`,
+  `python -m hermes_cli.main chat`, `hermes -z`, or `--oneshot`.
+- The guard belongs in `tools/terminal_tool.py`, not in global CLI startup.
+  Native Hermes internals, especially Kanban dispatcher workers that spawn
+  scoped `hermes -p <profile> chat -q ...` subprocesses directly, must keep
+  working.
+- Safe diagnostics remain allowed from terminal, for example
+  `hermes mcp test recraft`, `hermes gateway status`, and other non-chat
+  Hermes commands.
+- Image-generation loops should make structured Hermes tool calls in the
+  active turn (`mcp__hermes__mcp_recraft_*` through the bridge) or use native
+  Hermes delegation, never shell out to fresh Hermes chats for each variant.
+
+Regression coverage lives in
+`tests/hermes_cli/test_gateway_restart_loop.py::TestTerminalToolGatewayLifecycleGuard`.

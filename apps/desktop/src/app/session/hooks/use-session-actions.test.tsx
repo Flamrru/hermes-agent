@@ -1,11 +1,11 @@
 import { act, cleanup, render, waitFor } from '@testing-library/react'
 import type { MutableRefObject } from 'react'
 import { useEffect } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { getSessionMessages, type SessionInfo } from '@/hermes'
+import { getProfiles, getSession, getSessionMessages, type SessionInfo } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { $activeGatewayProfile, $newChatProfile } from '@/store/profile'
+import { $activeGatewayProfile, $newChatProfile, $profiles } from '@/store/profile'
 import { $projectScope, $projectTree, ALL_PROJECTS } from '@/store/projects'
 import {
   $activeSessionId,
@@ -28,6 +28,10 @@ import { useSessionActions } from './use-session-actions'
 vi.mock('@/hermes', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
   deleteSession: vi.fn(),
+  getProfiles: vi.fn(async () => ({ profiles: [] })),
+  getSession: vi.fn(async () => {
+    throw new Error('Session not found')
+  }),
   getSessionMessages: vi.fn(),
   listAllProfileSessions: vi.fn(),
   setApiRequestProfile: vi.fn(),
@@ -245,12 +249,19 @@ function ResumeHarness({
 }
 
 describe('resumeSession failure recovery', () => {
+  beforeEach(() => {
+    vi.mocked(getProfiles).mockResolvedValue({ profiles: [] } as never)
+    vi.mocked(getSession).mockRejectedValue(new Error('Session not found'))
+  })
+
   afterEach(() => {
     cleanup()
     setActiveSessionId(null)
     setResumeFailedSessionId(null)
     setMessages([])
     setSessions([])
+    $profiles.set([])
+    $activeGatewayProfile.set('default')
     vi.restoreAllMocks()
   })
 
@@ -374,6 +385,65 @@ describe('resumeSession failure recovery', () => {
     expect(resumeParams).not.toHaveProperty('lazy')
     expect(resumeParams).not.toHaveProperty('eager_build')
     expect(resumeParams).toMatchObject({ source: 'desktop' })
+  })
+
+  it('resolves the owning profile before cold-resuming a session when the profile cache is empty', async () => {
+    $activeGatewayProfile.set('claude2')
+    $profiles.set([])
+
+    vi.mocked(getProfiles).mockResolvedValue({
+      profiles: [
+        {
+          has_env: false,
+          is_default: true,
+          model: null,
+          name: 'default',
+          path: '/tmp/default',
+          provider: null,
+          skill_count: 0
+        },
+        {
+          has_env: false,
+          is_default: false,
+          model: null,
+          name: 'claude2',
+          path: '/tmp/claude2',
+          provider: null,
+          skill_count: 0
+        }
+      ]
+    } as never)
+
+    vi.mocked(getSession).mockImplementation(async (_id: string, profile?: string | null) => {
+      if (profile === 'claude2') {
+        return storedSession({ message_count: 1, profile: 'claude2' }) as never
+      }
+
+      throw new Error('Session not found')
+    })
+
+    let resumeParams: Record<string, unknown> | undefined
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'session.resume') {
+        resumeParams = params
+
+        return { session_id: 'runtime-1', resumed: params?.session_id, messages: [], info: {} } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({
+      messages: [{ content: 'existing text', role: 'user', timestamp: 1 }],
+      session_id: 'stored-1'
+    } as never)
+
+    await runResume(requestGateway)
+
+    expect(getProfiles).toHaveBeenCalled()
+    expect(getSession).toHaveBeenCalledWith('stored-1', 'claude2')
+    expect(getSessionMessages).toHaveBeenCalledWith('stored-1', 'claude2')
+    expect(resumeParams).toMatchObject({ profile: 'claude2', session_id: 'stored-1' })
   })
 
   it('arms the failure latch when resume succeeds with an empty transcript for a non-empty stored session', async () => {

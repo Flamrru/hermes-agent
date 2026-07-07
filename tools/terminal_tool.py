@@ -37,6 +37,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import time
 import threading
 import atexit
@@ -1922,6 +1923,182 @@ def _looks_like_help_or_version_command(command: str) -> bool:
     )
 
 
+_HERMES_AGENT_COMMAND_RE = re.compile(
+    r"(?im)"
+    r"(?:^|[;&|`(]\s*)"
+    r"(?:"
+    r"(?:[\w./~$-]*hermes)\s+[^\n#;&|]*?(?:\bchat\b|\B-z\b|--oneshot(?:=|\b))"
+    r"|"
+    r"(?:python(?:3)?\s+-m\s+hermes_cli\.main)\s+[^\n#;&|]*?(?:\bchat\b|\B-z\b|--oneshot(?:=|\b))"
+    r")"
+)
+_HERMES_GLOBAL_VALUE_FLAGS = {
+    "-p",
+    "--profile",
+    "-m",
+    "--model",
+    "--provider",
+    "-t",
+    "--toolsets",
+    "-r",
+    "--resume",
+    "-s",
+    "--skills",
+    "-c",
+    "--continue",
+}
+_HERMES_GLOBAL_VALUE_PREFIXES = {
+    "--profile=",
+    "--model=",
+    "--provider=",
+    "--toolsets=",
+    "--resume=",
+    "--skills=",
+    "--continue=",
+    "--oneshot=",
+}
+_SHELL_SEPARATORS = {";", "&&", "||", "|"}
+_SCRIPT_INTERPRETERS = {
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "fish",
+    "python",
+    "python3",
+}
+_NESTED_AGENT_SCRIPT_MAX_BYTES = 512 * 1024
+
+
+def _token_basename(token: str) -> str:
+    token = token.strip().strip("\"'")
+    token = token.rsplit("/", 1)[-1]
+    return token.lower()
+
+
+def _token_is_hermes(token: str) -> bool:
+    return _token_basename(token) in {"hermes", "hermes.exe"}
+
+
+def _hermes_args_start_agent(tokens: list[str], start: int) -> bool:
+    """Return True when tokens after `hermes` start a chat/oneshot agent."""
+    i = start
+    while i < len(tokens):
+        token = tokens[i]
+        if token in _SHELL_SEPARATORS:
+            return False
+        if token == "chat":
+            return True
+        if token in {"-z", "--oneshot"} or token.startswith("--oneshot="):
+            return True
+        if token == "--":
+            return False
+        if token in _HERMES_GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(token.startswith(prefix) for prefix in _HERMES_GLOBAL_VALUE_PREFIXES):
+            i += 1
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        return False
+    return False
+
+
+def _argv_contains_nested_hermes_agent(tokens: list[str]) -> bool:
+    for idx, token in enumerate(tokens):
+        if _token_is_hermes(token) and _hermes_args_start_agent(tokens, idx + 1):
+            return True
+        if (
+            _token_basename(token) in {"python", "python3"}
+            and idx + 2 < len(tokens)
+            and tokens[idx + 1] == "-m"
+            and tokens[idx + 2] == "hermes_cli.main"
+            and _hermes_args_start_agent(tokens, idx + 3)
+        ):
+            return True
+    return False
+
+
+def _contains_nested_hermes_agent_invocation(text: str) -> bool:
+    """Return True for shell-command-shaped nested Hermes chat/oneshot runs."""
+    if not text:
+        return False
+    try:
+        if _argv_contains_nested_hermes_agent(shlex.split(text, comments=True)):
+            return True
+    except ValueError:
+        pass
+    else:
+        if "\n" not in text:
+            return False
+    return bool(_HERMES_AGENT_COMMAND_RE.search(text))
+
+
+def _resolve_command_path(token: str, cwd: str) -> Path:
+    expanded = os.path.expandvars(os.path.expanduser(token))
+    path = Path(expanded)
+    if not path.is_absolute():
+        path = Path(cwd) / path
+    return path
+
+
+def _read_small_script(path: Path) -> str:
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    if not stat.st_size or stat.st_size > _NESTED_AGENT_SCRIPT_MAX_BYTES:
+        return ""
+    try:
+        return path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _nested_hermes_agent_source(command: str, cwd: str) -> str | None:
+    """Return a source label when a terminal command would spawn Hermes chat.
+
+    Native Hermes internals may legitimately spawn kanban/worker chat
+    subprocesses. This guard applies only to model-controlled terminal commands
+    running inside the gateway, where spawning `hermes chat` creates a second
+    unmanaged agent session instead of using the current Hermes tool loop.
+    """
+    if _contains_nested_hermes_agent_invocation(command):
+        return "command"
+
+    try:
+        tokens = shlex.split(command, comments=True)
+    except ValueError:
+        return None
+
+    for idx, token in enumerate(tokens):
+        if _token_basename(token) not in _SCRIPT_INTERPRETERS:
+            continue
+
+        j = idx + 1
+        while j < len(tokens):
+            arg = tokens[j]
+            if arg in _SHELL_SEPARATORS:
+                break
+            if arg == "-c" or (arg.startswith("-") and "c" in arg[1:] and _token_basename(token) in {"bash", "sh", "zsh", "dash", "fish"}):
+                if j + 1 < len(tokens) and _contains_nested_hermes_agent_invocation(tokens[j + 1]):
+                    return "inline script"
+                break
+            if arg.startswith("-"):
+                j += 1
+                continue
+
+            path = _resolve_command_path(arg, cwd)
+            script = _read_small_script(path)
+            if script and _contains_nested_hermes_agent_invocation(script):
+                return str(path)
+            break
+
+    return None
+
+
 def _foreground_background_guidance(command: str) -> str | None:
     """Suggest background mode when a foreground command looks long-lived.
 
@@ -2269,6 +2446,26 @@ def terminal_tool(
                         "it could complete (SIGTERM propagates to child processes). "
                         "Run `hermes gateway restart` from a separate shell outside "
                         "the running gateway."
+                    ),
+                    "status": "error",
+                }, ensure_ascii=False)
+            nested_source = _nested_hermes_agent_source(
+                command,
+                _resolve_command_cwd(workdir=workdir, env=env, default_cwd=cwd),
+            )
+            if nested_source:
+                return json.dumps({
+                    "output": "",
+                    "exit_code": 1,
+                    "error": (
+                        "Blocked: model-controlled terminal commands inside the "
+                        "gateway must not start nested `hermes chat` or "
+                        "`hermes -z` agent sessions. That bypasses the current "
+                        "Hermes turn's native session, context, tool-progress, "
+                        "memory, and caching ownership. Use the active Hermes "
+                        "tools directly (for example the structured Recraft MCP "
+                        "tool) or `delegate_task`/`browser_delegate` for subwork. "
+                        f"Detected in {nested_source}."
                     ),
                     "status": "error",
                 }, ensure_ascii=False)

@@ -10,9 +10,12 @@ import {
   $workingSessionIds,
   applyConfiguredDefaultProjectDir,
   getRecentlySettledSessionIds,
+  getRememberedSession,
+  getRememberedSessionProfile,
   mergeSessionPage,
   sessionPinId,
   setCurrentCwd,
+  setRememberedSession,
   setSessionAttention,
   setSessionWorking,
   workspaceCwdForNewSession
@@ -74,6 +77,37 @@ describe('sessionPinId', () => {
     // After auto-compression the entry surfaces under a fresh tip id but keeps
     // the original root — pinning on the root keeps the pin stable.
     expect(sessionPinId(session({ id: 'tip', _lineage_root_id: 'root' }))).toBe('root')
+  })
+})
+
+describe('remembered session', () => {
+  afterEach(() => {
+    window.localStorage.removeItem('hermes.desktop.lastSessionId')
+    window.localStorage.removeItem('hermes.desktop.lastSessionRef.v1')
+  })
+
+  it('reads legacy scalar last-session ids', () => {
+    window.localStorage.setItem('hermes.desktop.lastSessionId', 'session-1')
+
+    expect(getRememberedSession()).toEqual({ id: 'session-1', profile: null })
+  })
+
+  it('persists the owning profile while keeping the legacy scalar in sync', () => {
+    setRememberedSession({ id: 'session-2', profile: 'claude2' })
+
+    expect(getRememberedSession()).toEqual({ id: 'session-2', profile: 'claude2' })
+    expect(getRememberedSessionProfile('session-2')).toBe('claude2')
+    expect(getRememberedSessionProfile('other')).toBeNull()
+    expect(window.localStorage.getItem('hermes.desktop.lastSessionId')).toBe('session-2')
+  })
+
+  it('clears both remembered-session formats', () => {
+    setRememberedSession({ id: 'session-2', profile: 'claude2' })
+    setRememberedSession(null)
+
+    expect(getRememberedSession()).toBeNull()
+    expect(window.localStorage.getItem('hermes.desktop.lastSessionId')).toBeNull()
+    expect(window.localStorage.getItem('hermes.desktop.lastSessionRef.v1')).toBeNull()
   })
 })
 

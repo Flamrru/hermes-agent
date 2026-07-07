@@ -861,6 +861,22 @@ def run_conversation(
     _should_review_memory = _ctx.should_review_memory
     _plugin_user_context = _ctx.plugin_user_context
     _ext_prefetch_cache = _ctx.ext_prefetch_cache
+    _fable_tool_worker_context = ""
+    try:
+        from agent.fable_tool_router import maybe_run_fable_tool_worker
+
+        _fable_tool_worker_context = maybe_run_fable_tool_worker(
+            agent,
+            user_message=user_message,
+            messages=messages,
+            task_id=effective_task_id,
+        )
+    except Exception as _fable_router_exc:
+        logger.warning(
+            "Fable tool router setup failed; continuing without Opus worker: %s",
+            _fable_router_exc,
+            exc_info=True,
+        )
 
     # Main conversation loop counters (pure locals consumed by the loop below).
     api_call_count = 0
@@ -1066,6 +1082,8 @@ def run_conversation(
                         _injections.append(_fenced)
                 if _plugin_user_context:
                     _injections.append(_plugin_user_context)
+                if _fable_tool_worker_context:
+                    _injections.append(_fable_tool_worker_context)
                 if _injections:
                     _base = api_msg.get("content", "")
                     if isinstance(_base, str):
@@ -1112,6 +1130,13 @@ def run_conversation(
         effective_system = active_system_prompt or ""
         if agent.ephemeral_system_prompt:
             effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
+        try:
+            from agent.fable_tool_router import fable_system_policy_text, should_disable_direct_fable_tools
+
+            if should_disable_direct_fable_tools(agent):
+                effective_system = (effective_system + "\n\n" + fable_system_policy_text()).strip()
+        except Exception:
+            logger.debug("Fable tool router system policy check failed", exc_info=True)
         if effective_system:
             api_messages = [{"role": "system", "content": effective_system}] + api_messages
 

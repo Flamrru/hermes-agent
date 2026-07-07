@@ -46,8 +46,14 @@ import {
   setPetOverlaySubmitHandler
 } from '../store/pet-overlay'
 import { $filePreviewTarget, $previewTarget, closeActiveRightRailTab } from '../store/preview'
-import { $activeGatewayProfile, $freshSessionRequest, $profileScope, refreshActiveProfile } from '../store/profile'
-import { $startWorkSessionRequest, followActiveSessionCwd } from '../store/projects'
+import {
+  $activeGatewayProfile,
+  $freshSessionRequest,
+  $profileScope,
+  ensureGatewayProfile,
+  refreshActiveProfile
+} from '../store/profile'
+import { $startWorkSessionRequest, followActiveSessionCwd, resolveNewSessionCwd } from '../store/projects'
 import { $reviewOpen, REVIEW_PANE_ID } from '../store/review'
 import {
   $activeSessionId,
@@ -61,14 +67,14 @@ import {
   $resumeFailedSessionId,
   $selectedStoredSessionId,
   $sessions,
-  getRememberedSessionId,
+  getRememberedSession,
   sessionPinId,
   setAwaitingResponse,
   setBusy,
   setCurrentModel,
   setCurrentProvider,
   setMessages,
-  setRememberedSessionId
+  setRememberedSession
 } from '../store/session'
 import { onSessionsChanged } from '../store/session-sync'
 import { clearSessionTodos, setSessionTodos, todosForHydration } from '../store/todos'
@@ -194,7 +200,9 @@ export function DesktopController() {
   const filePreviewTarget = useStore($filePreviewTarget)
   const previewTarget = useStore($previewTarget)
   const selectedStoredSessionId = useStore($selectedStoredSessionId)
+  const sessions = useStore($sessions)
   const messagingSessions = useStore($messagingSessions)
+  const activeGatewayProfile = useStore($activeGatewayProfile)
   const terminalTakeover = useStore($terminalTakeover)
   const reviewOpen = useStore($reviewOpen)
   const fileBrowserOpen = useStore($fileBrowserOpen)
@@ -272,9 +280,14 @@ export function DesktopController() {
   // Remember the open chat so a relaunch reopens it instead of an empty new-chat.
   useEffect(() => {
     if (routedSessionId) {
-      setRememberedSessionId(routedSessionId)
+      const stored = [...sessions, ...messagingSessions].find(session => sessionMatchesStoredId(session, routedSessionId))
+
+      setRememberedSession({
+        id: routedSessionId,
+        profile: stored?.profile ?? activeGatewayProfile
+      })
     }
-  }, [routedSessionId])
+  }, [activeGatewayProfile, messagingSessions, routedSessionId, sessions])
 
   // Restore that chat once, on cold start only (we're at the new-chat route and
   // haven't navigated yet). A dead/deleted id self-clears via the exhausted latch
@@ -286,16 +299,22 @@ export function DesktopController() {
     }
 
     restoredLastSessionRef.current = true
-    const last = getRememberedSessionId()
+    const last = getRememberedSession()
 
-    if (last && location.pathname === NEW_CHAT_ROUTE) {
-      navigate(sessionRoute(last), { replace: true })
+    if (last?.id && location.pathname === NEW_CHAT_ROUTE) {
+      void (async () => {
+        if (last.profile) {
+          await ensureGatewayProfile(last.profile).catch(() => undefined)
+        }
+
+        navigate(sessionRoute(last.id), { replace: true })
+      })()
     }
   }, [location.pathname, navigate])
 
   useEffect(() => {
-    if (resumeExhaustedSessionId && getRememberedSessionId() === resumeExhaustedSessionId) {
-      setRememberedSessionId(null)
+    if (resumeExhaustedSessionId && getRememberedSession()?.id === resumeExhaustedSessionId) {
+      setRememberedSession(null)
     }
   }, [resumeExhaustedSessionId])
 
@@ -655,7 +674,6 @@ export function DesktopController() {
   // without this the statusbar keeps showing the previous profile's model
   // (the "forgets the LLM setting" report). gatewayState stays 'open' across a
   // swap (background sockets persist), so the open→open effect won't re-run.
-  const activeGatewayProfile = useStore($activeGatewayProfile)
   const lastGatewayProfileRef = useRef(activeGatewayProfile)
 
   useEffect(() => {

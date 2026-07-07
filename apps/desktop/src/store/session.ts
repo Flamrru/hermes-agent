@@ -23,10 +23,85 @@ const COMPOSER_FAST_KEY = 'hermes.desktop.composer.fast'
 
 // The last chat the user had open, so a relaunch lands back on it instead of an
 // empty new-chat. Stored (not runtime) id — the route is keyed by stored id.
+// v2 also carries the owning profile so cold-start resume can target the right
+// profile backend before the session list has hydrated.
 const LAST_SESSION_KEY = 'hermes.desktop.lastSessionId'
+const LAST_SESSION_REF_KEY = 'hermes.desktop.lastSessionRef.v1'
 
-export const getRememberedSessionId = (): null | string => storedString(LAST_SESSION_KEY)
-export const setRememberedSessionId = (id: null | string) => persistString(LAST_SESSION_KEY, id)
+export interface RememberedSessionRef {
+  id: string
+  profile?: null | string
+}
+
+function cleanProfile(profile: null | string | undefined): null | string {
+  const value = profile?.trim()
+
+  return value ? value : null
+}
+
+function parseRememberedSessionRef(raw: null | string): null | RememberedSessionRef {
+  if (!raw) {
+    return null
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as unknown
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null
+    }
+
+    const id = typeof (parsed as { id?: unknown }).id === 'string' ? (parsed as { id: string }).id.trim() : ''
+    const profile =
+      typeof (parsed as { profile?: unknown }).profile === 'string'
+        ? cleanProfile((parsed as { profile: string }).profile)
+        : null
+
+    return id ? { id, profile } : null
+  } catch {
+    return null
+  }
+}
+
+export function getRememberedSession(): null | RememberedSessionRef {
+  const ref = parseRememberedSessionRef(storedString(LAST_SESSION_REF_KEY))
+
+  if (ref) {
+    return ref
+  }
+
+  const legacyId = storedString(LAST_SESSION_KEY)?.trim()
+
+  return legacyId ? { id: legacyId, profile: null } : null
+}
+
+export const getRememberedSessionId = (): null | string => getRememberedSession()?.id ?? null
+
+export function getRememberedSessionProfile(id: string): null | string {
+  const ref = getRememberedSession()
+
+  return ref?.id === id ? cleanProfile(ref.profile) : null
+}
+
+export function setRememberedSession(ref: null | RememberedSessionRef): void {
+  const id = ref?.id.trim()
+
+  if (!id) {
+    persistString(LAST_SESSION_REF_KEY, null)
+    persistString(LAST_SESSION_KEY, null)
+
+    return
+  }
+
+  const profile = cleanProfile(ref?.profile)
+  persistString(LAST_SESSION_REF_KEY, JSON.stringify({ id, ...(profile ? { profile } : {}) }))
+  // Keep the legacy scalar updated for older builds and for easy manual
+  // inspection in Electron's LevelDB.
+  persistString(LAST_SESSION_KEY, id)
+}
+
+export const setRememberedSessionId = (id: null | string): void =>
+  setRememberedSession(id ? { id, profile: null } : null)
 
 let configuredDefaultProjectDir = ''
 

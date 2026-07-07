@@ -1062,7 +1062,7 @@ def test_runtime_bridges_mcp_tool_progress_to_callback(tmp_path, monkeypatch):
     ]
 
 
-def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch):
+def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
 
     def fake_run(cmd, **kwargs):
@@ -1105,12 +1105,13 @@ def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch)
         )
 
     runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
-    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
-        response = runtime.complete(
-            model="sonnet",
-            messages=[{"role": "user", "content": "Use terminal"}],
-            tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
-        )
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            response = runtime.complete(
+                model="sonnet",
+                messages=[{"role": "user", "content": "Use terminal"}],
+                tools=[{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}],
+            )
 
     events = response.choices[0].message._claude_cli_internal_tool_events
     assert events == [
@@ -1136,6 +1137,13 @@ def test_runtime_captures_internal_hermes_mcp_tool_events(tmp_path, monkeypatch)
 
     normalized = ChatCompletionsTransport().normalize_response(response)
     assert normalized.claude_cli_internal_tool_events == events
+    assert "Claude CLI Hermes MCP tool_call" in caplog.text
+    assert "Claude CLI Hermes MCP tool_result" in caplog.text
+    assert "tool=terminal" in caplog.text
+    assert "tool_call_id=toolu_1" in caplog.text
+    assert "content_chars=20" in caplog.text
+    assert "echo CLI_SHADOW_NEEDLE" not in caplog.text
+    assert "CLI_SHADOW_NEEDLE OK" not in caplog.text
 
 
 def test_runtime_ignores_toolsearch_results_in_internal_tool_events(tmp_path, monkeypatch):
@@ -1469,6 +1477,200 @@ def test_runtime_resumes_with_delta_prompt(tmp_path, monkeypatch):
     assert "second" in second_prompt
     assert "stable system" not in second_prompt
     assert "ok 1" not in second_prompt
+
+
+def test_runtime_fable_toolless_resume_uses_fork_session_delta(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"type":"result","result":"ok 1","session_id":"sess-fable"}\n',
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"fork ok","session_id":"sess-fork"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "bist du immer noch da?"},
+    ]
+    with caplog.at_level(logging.WARNING, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="claude-fable-5", messages=first_messages, tools=[])
+            response = runtime.complete(model="claude-fable-5", messages=second_messages, tools=[])
+
+    assert len(calls) == 2
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-fable"
+    assert "--fork-session" in calls[1]["cmd"]
+    assert "--session-id" not in calls[1]["cmd"]
+    assert "--system-prompt" not in calls[1]["cmd"]
+    assert "first" not in calls[1]["input"]
+    assert "ok 1" not in calls[1]["input"]
+    assert "bist du immer noch da?" in calls[1]["input"]
+    assert response.choices[0].message.content == "fork ok"
+    assert runtime._load_binding()["session_id"] == "sess-fork"
+    assert "Fable resume hit Anthropic Usage Policy block" not in caplog.text
+
+
+def test_runtime_fable_tool_enabled_followup_uses_fresh_session(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"type":"result","result":"ok 1","session_id":"sess-fable"}\n',
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"fresh ok","session_id":"sess-fresh"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "bist du immer noch da?"},
+    ]
+    tools = [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+
+    with caplog.at_level(logging.INFO, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="claude-fable-5", messages=first_messages, tools=tools)
+            response = runtime.complete(model="claude-fable-5", messages=second_messages, tools=tools)
+
+    assert len(calls) == 2
+    assert "--resume" not in calls[1]["cmd"]
+    assert "--fork-session" not in calls[1]["cmd"]
+    assert "--session-id" in calls[1]["cmd"]
+    assert "--system-prompt" in calls[1]["cmd"]
+    assert "first" in calls[1]["input"]
+    assert "ok 1" in calls[1]["input"]
+    assert "bist du immer noch da?" in calls[1]["input"]
+    assert response.choices[0].message.content == "fresh ok"
+    assert runtime._load_binding()["session_id"] == "sess-fresh"
+    assert "Fable tool-enabled resume disabled" in caplog.text
+
+
+def test_runtime_fable_fork_resume_policy_block_retries_once_fresh(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+    streamed: list[str] = []
+    aup_error = (
+        "API Error: Claude Code is unable to respond to this request, which appears "
+        "to violate our Usage Policy. This request triggered restrictions on "
+        "violative cyber content and was blocked under Anthropic's Usage Policy."
+    )
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        stdout_line_callback = kwargs.get("stdout_line_callback")
+        if callable(stdout_line_callback):
+            stdout_line_callback(
+                '{"type":"assistant","message":{"content":[{"type":"text","text":"visible stream"}]}}\n'
+            )
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"type":"result","result":"ok 1","session_id":"sess-fable"}\n',
+                stderr="",
+            )
+        if len(calls) == 2:
+            return SimpleNamespace(returncode=1, stdout="", stderr=aup_error)
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"fresh ok","session_id":"sess-fresh"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "bist du immer noch da?"},
+    ]
+    with caplog.at_level(logging.WARNING, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="claude-fable-5", messages=first_messages, tools=[])
+            response = runtime.complete(
+                model="claude-fable-5",
+                messages=second_messages,
+                tools=[],
+                stream_callback=streamed.append,
+            )
+
+    assert len(calls) == 3
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-fable"
+    assert "--fork-session" in calls[1]["cmd"]
+    assert "--resume" not in calls[2]["cmd"]
+    assert "--fork-session" not in calls[2]["cmd"]
+    assert "--session-id" in calls[2]["cmd"]
+    assert "--system-prompt" in calls[2]["cmd"]
+    assert "first" in calls[2]["input"]
+    assert "ok 1" in calls[2]["input"]
+    assert "bist du immer noch da?" in calls[2]["input"]
+    assert streamed == ["visible stream"]
+    assert response.choices[0].message.content == "fresh ok"
+    assert runtime._load_binding()["session_id"] == "sess-fresh"
+    assert "Fable resume hit Anthropic Usage Policy block" in caplog.text
+
+
+def test_runtime_non_fable_resume_policy_block_is_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+    aup_error = (
+        "API Error: Claude Code is unable to respond to this request, which appears "
+        "to violate our Usage Policy. This request triggered restrictions on "
+        "violative cyber content and was blocked under Anthropic's Usage Policy."
+    )
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"type":"result","result":"ok 1","session_id":"sess-sonnet"}\n',
+                stderr="",
+            )
+        return SimpleNamespace(returncode=1, stdout="", stderr=aup_error)
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    first_messages = [{"role": "user", "content": "first"}]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "second"},
+    ]
+
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(model="sonnet", messages=first_messages, tools=[])
+        with pytest.raises(RuntimeError, match="Usage Policy"):
+            runtime.complete(model="sonnet", messages=second_messages, tools=[])
+
+    assert len(calls) == 2
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-sonnet"
+    assert runtime._load_binding()["session_id"] == "sess-sonnet"
 
 
 def test_runtime_prefix_hash_ignores_replayed_gateway_metadata(tmp_path, monkeypatch, caplog):

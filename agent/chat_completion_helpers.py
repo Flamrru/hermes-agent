@@ -1056,6 +1056,19 @@ def build_api_kwargs(agent, api_messages: list) -> dict:
         agent.tools,
         api_messages,
     )
+    try:
+        from agent.fable_tool_router import should_disable_direct_fable_tools
+
+        if should_disable_direct_fable_tools(agent):
+            if tools_for_api:
+                logger.info(
+                    "%sFable tool router: suppressing direct tool schema for "
+                    "Claude CLI Fable request; tool work is delegated to Opus",
+                    getattr(agent, "log_prefix", ""),
+                )
+            tools_for_api = []
+    except Exception:
+        logger.debug("Fable tool router direct-tool suppression check failed", exc_info=True)
 
     if agent.api_mode == "claude_cli":
         return {
