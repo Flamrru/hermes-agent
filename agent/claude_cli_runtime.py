@@ -14,6 +14,7 @@ import mimetypes
 import os
 import base64
 import binascii
+import queue
 import re
 import signal
 import shlex
@@ -1278,6 +1279,7 @@ class ClaudeCliRuntime:
         disabled_toolsets: list[str] | None = None,
         transactional_fable_mcp: bool | None = None,
         resume_fable_sessions: bool | None = None,
+        live_fable_stdio: bool | None = None,
     ):
         self.command = command or resolve_claude_cli_command()
         self.args = list(args if args is not None else resolve_claude_cli_args())
@@ -1291,9 +1293,20 @@ class ClaudeCliRuntime:
         self.disabled_toolsets = list(disabled_toolsets) if disabled_toolsets is not None else None
         self.transactional_fable_mcp = transactional_fable_mcp
         self.resume_fable_sessions = resume_fable_sessions
+        self.live_fable_stdio = live_fable_stdio
         self._session_file = get_hermes_home() / _SESSION_FILE_NAME
         self._active_proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
+        self._live_lock = threading.RLock()
+        self._live_proc: subprocess.Popen[str] | None = None
+        self._live_stdout: queue.Queue[str | None] | None = None
+        self._live_stderr: list[str] = []
+        self._live_tmpdir: tempfile.TemporaryDirectory[str] | None = None
+        self._live_fingerprint = ""
+        self._live_fingerprint_parts: dict[str, str] = {}
+        self._live_sent_message_count = 0
+        self._live_prefix_hash = ""
+        self._live_session_id = ""
 
     def complete(
         self,
@@ -1382,6 +1395,14 @@ class ClaudeCliRuntime:
                     .lower()
                     not in {"0", "false", "no", "off"}
                 )
+                live_fable_stdio = (
+                    bool(self.live_fable_stdio)
+                    if self.live_fable_stdio is not None
+                    else _fable_setting("HERMES_FABLE_LIVE_STDIO", "0")
+                    .strip()
+                    .lower()
+                    not in {"0", "false", "no", "off"}
+                )
                 logger.debug(
                     "Claude CLI Fable policy: transactional_mcp=%s raw=%r "
                     "runtime_override=%r hermes_home=%s",
@@ -1391,10 +1412,30 @@ class ClaudeCliRuntime:
                     os.environ.get("HERMES_HOME", ""),
                 )
             except Exception:
+                live_fable_stdio = False
                 logger.debug(
                     "Could not resolve Fable transactional MCP policy",
                     exc_info=True,
                 )
+        else:
+            live_fable_stdio = False
+        if live_fable_stdio:
+            return self._complete_live_stdio(
+                model=normalized_model,
+                request_messages=request_messages,
+                tools=tools,
+                tool_names=tool_names,
+                timeout_seconds=_timeout_seconds(timeout),
+                reasoning_config=reasoning_config,
+                stream_callback=stream_callback,
+                tool_progress_callback=tool_progress_callback,
+                user_task=user_task,
+                parent_tool_proxy_url=parent_tool_proxy_url,
+                parent_tool_proxy_token=parent_tool_proxy_token,
+                context_hash=context_hash,
+                context_hash_parts=context_hash_parts,
+                tool_names_hash=tool_names_hash,
+            )
         fable_tool_resume_disabled = bool(
             can_resume and fable_model and tool_names and not transactional_fable_mcp
         )
@@ -2192,6 +2233,353 @@ class ClaudeCliRuntime:
             raise RuntimeError(f"Claude CLI request failed: {output.get('result') or 'unknown error'}")
         return output, output.get("session_id") or resume_session_id or fresh_session_id
 
+    def _complete_live_stdio(
+        self,
+        *,
+        model: str,
+        request_messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_names: list[str],
+        timeout_seconds: float | None,
+        reasoning_config: dict[str, Any] | None,
+        stream_callback: Any,
+        tool_progress_callback: Any,
+        user_task: str | None,
+        parent_tool_proxy_url: str | None,
+        parent_tool_proxy_token: str | None,
+        context_hash: str,
+        context_hash_parts: dict[str, str],
+        tool_names_hash: str,
+    ) -> Any:
+        """Run a Fable conversation through one long-lived Claude stdio process."""
+        effort = _claude_cli_effort_from_reasoning_config(reasoning_config)
+        system_text = _system_prompt_text(request_messages, tool_names=tool_names)
+        fingerprint_parts = {
+            "model": _sha256_text(model),
+            "effort": _sha256_text(effort or ""),
+            "system": _sha256_text(system_text),
+            "tools": _tool_schema_hash(tools),
+            "tool_names": _sha256_text(_json_dumps_stable(tool_names)),
+            "proxy": _sha256_text(
+                f"{parent_tool_proxy_url or ''}\0{parent_tool_proxy_token or ''}"
+            ),
+            "command": _sha256_text(self.command),
+            "args": _sha256_text(_json_dumps_stable(self.args)),
+            "cwd": _sha256_text(self.cwd),
+        }
+        fingerprint = _sha256_text(_json_dumps_stable(fingerprint_parts))
+
+        with self._live_lock, _session_lock(self.session_key):
+            process_reused = bool(
+                self._live_proc is not None
+                and self._live_proc.poll() is None
+                and self._live_fingerprint == fingerprint
+            )
+            prefix_matches = bool(
+                process_reused
+                and self._live_sent_message_count <= len(request_messages)
+                and self._messages_hash(request_messages[: self._live_sent_message_count])
+                == self._live_prefix_hash
+            )
+            if not prefix_matches:
+                if process_reused and self._live_fingerprint != fingerprint:
+                    changed = sorted(
+                        key
+                        for key, value in fingerprint_parts.items()
+                        if self._live_fingerprint_parts.get(key) != value
+                    )
+                    logger.info(
+                        "Claude CLI live stdio contract changed; restarting parts=%s",
+                        ",".join(changed) or "unknown",
+                    )
+                self._close_live_process("new_or_changed_context")
+                self._start_live_process(
+                    model=model,
+                    effort=effort,
+                    system_text=system_text,
+                    tool_names=tool_names,
+                    tool_defs=tools,
+                    user_task=user_task,
+                    parent_tool_proxy_url=parent_tool_proxy_url,
+                    parent_tool_proxy_token=parent_tool_proxy_token,
+                    fingerprint=fingerprint,
+                    fingerprint_parts=fingerprint_parts,
+                )
+                prompt_messages = request_messages
+                process_reused = False
+            else:
+                prompt_messages = self._trim_resume_delta(
+                    request_messages[self._live_sent_message_count :]
+                )
+
+            prompt_text, _, prompt_chars, cli_image_count = _prepare_claude_cli_input(
+                prompt_messages, self.cwd
+            )
+            logger.info(
+                "Claude CLI live stdio request: model=%s messages=%d delta_messages=%d "
+                "prompt_chars=%d tools=%d session_key=%s process_reused=%s "
+                "session_id=%s cli_images=%d",
+                model,
+                len(request_messages),
+                len(prompt_messages),
+                prompt_chars,
+                len(tool_names),
+                self.session_key,
+                process_reused,
+                self._live_session_id,
+                cli_image_count,
+            )
+            output = self._run_live_turn(
+                prompt_text,
+                timeout_seconds=timeout_seconds,
+                stream_callback=stream_callback,
+                tool_names=tool_names,
+            )
+            # A policy refusal is still a completed turn in Claude's live
+            # conversation. Preserve continuity and return the text instead of
+            # triggering Hermes' provider retry with a duplicate user message.
+            policy_block = bool(output.get("is_error") and _looks_like_claude_cli_aup_block(
+                RuntimeError(f"Claude CLI request failed: {output.get('result') or ''}")
+            ))
+            self._live_sent_message_count = len(request_messages)
+            self._live_prefix_hash = self._messages_hash(request_messages)
+            session_id = str(output.get("session_id") or self._live_session_id or "")
+            if session_id:
+                self._live_session_id = session_id
+            if output.get("is_error") and not policy_block:
+                raise RuntimeError(
+                    f"Claude CLI request failed: {output.get('result') or 'unknown error'}"
+                )
+
+            self._log_internal_tool_events(output, model=model, session_id=session_id)
+            response_jsonl_bytes, _ = self._session_jsonl_stats(session_id)
+            context_pressure_tokens = self._session_jsonl_context_pressure_tokens(session_id)
+            usage = output.get("usage") if isinstance(output.get("usage"), dict) else {}
+            if context_pressure_tokens:
+                usage["context_pressure_tokens"] = context_pressure_tokens
+                output["usage"] = usage
+            self._save_binding({
+                "session_id": session_id,
+                "sent_message_count": len(request_messages),
+                "prefix_hash": self._live_prefix_hash,
+                "context_hash": context_hash,
+                "context_hash_parts": context_hash_parts,
+                "model": model,
+                "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+                "tool_names_hash": tool_names_hash,
+                "tool_names_count": len(tool_names),
+                "transport": "live-stdio",
+                "updated_at": time.time(),
+            })
+            logger.info(
+                "Claude CLI live stdio response: session_id=%s policy_block=%s "
+                "prompt_tokens=%s completion_tokens=%s cached_tokens=%s cache_write_tokens=%s "
+                "context_pressure_tokens=%s context_pressure_source=jsonl session_jsonl_bytes=%s",
+                session_id,
+                policy_block,
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                usage.get("cached_tokens"),
+                usage.get("cache_write_tokens"),
+                usage.get("context_pressure_tokens"),
+                response_jsonl_bytes,
+            )
+            return self._to_openai_response(output, model=model)
+
+    def _start_live_process(
+        self,
+        *,
+        model: str,
+        effort: str | None,
+        system_text: str,
+        tool_names: list[str],
+        tool_defs: list[dict[str, Any]] | None,
+        user_task: str | None,
+        parent_tool_proxy_url: str | None,
+        parent_tool_proxy_token: str | None,
+        fingerprint: str,
+        fingerprint_parts: dict[str, str],
+    ) -> None:
+        tmpdir = tempfile.TemporaryDirectory(prefix="hermes-claude-live-")
+        tmp_path = Path(tmpdir.name)
+        mcp_config = (
+            self._write_mcp_config(
+                tmp_path,
+                tool_names,
+                tool_defs=tool_defs,
+                user_task=user_task,
+                parent_tool_proxy_url=parent_tool_proxy_url,
+                parent_tool_proxy_token=parent_tool_proxy_token,
+            )
+            if tool_names
+            else None
+        )
+        command = self._build_command(
+            model=model,
+            effort=effort,
+            mcp_config=mcp_config,
+            system_text=system_text,
+            resume_session_id=None,
+            fresh_session_id=None,
+            input_format="stream-json",
+        )
+        command = self._remove_flag_value(command, "--session-id")
+        command = self._remove_flag_value(command, "--resume")
+        command = self._remove_flag_value(command, "--max-turns")
+        command = self._ensure_flag_value(command, "--permission-prompt-tool", "stdio")
+        command = self._ensure_flag(command, "--replay-user-messages")
+        try:
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                cwd=self.cwd,
+                env=build_claude_cli_subprocess_env(),
+                start_new_session=True,
+            )
+        except Exception:
+            tmpdir.cleanup()
+            raise
+
+        stdout_queue: queue.Queue[str | None] = queue.Queue()
+        stderr_parts: list[str] = []
+
+        def _read_stdout() -> None:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    stdout_queue.put(line)
+            finally:
+                stdout_queue.put(None)
+
+        def _read_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    stderr_parts.append(line)
+                    if len(stderr_parts) > 500:
+                        del stderr_parts[:100]
+            except Exception:
+                logger.debug("Claude CLI live stderr reader failed", exc_info=True)
+
+        threading.Thread(
+            target=_read_stdout, name="hermes-claude-live-stdout", daemon=True
+        ).start()
+        threading.Thread(
+            target=_read_stderr, name="hermes-claude-live-stderr", daemon=True
+        ).start()
+        self._live_proc = proc
+        self._live_stdout = stdout_queue
+        self._live_stderr = stderr_parts
+        self._live_tmpdir = tmpdir
+        self._live_fingerprint = fingerprint
+        self._live_fingerprint_parts = dict(fingerprint_parts)
+        self._live_sent_message_count = 0
+        self._live_prefix_hash = ""
+        self._live_session_id = ""
+        logger.info("Claude CLI live stdio process started pid=%s", proc.pid)
+
+    def _run_live_turn(
+        self,
+        prompt_text: str,
+        *,
+        timeout_seconds: float | None,
+        stream_callback: Any,
+        tool_names: list[str],
+    ) -> dict[str, Any]:
+        proc = self._live_proc
+        stdout_queue = self._live_stdout
+        if proc is None or stdout_queue is None or proc.stdin is None or proc.poll() is not None:
+            raise RuntimeError("Claude CLI live stdio process is not running")
+        payload = {
+            "type": "user",
+            "session_id": "",
+            "parent_tool_use_id": None,
+            "message": {"role": "user", "content": prompt_text},
+        }
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except Exception as exc:
+            self._close_live_process("stdin_failure")
+            raise RuntimeError("Claude CLI live stdio write failed") from exc
+
+        with self._active_proc_lock:
+            self._active_proc = proc
+        lines: list[str] = []
+        live_state: dict[str, Any] = {
+            "last_message_text": "",
+            "tool_use_ids": set(),
+            "tool_names": list(tool_names),
+            "saw_visible_tool_poison": False,
+        }
+        deadline = time.monotonic() + timeout_seconds if timeout_seconds is not None else None
+        try:
+            while True:
+                wait = 0.25
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._close_live_process("turn_timeout")
+                        raise RuntimeError("Claude CLI live stdio request timed out")
+                    wait = min(wait, remaining)
+                try:
+                    raw_line = stdout_queue.get(timeout=wait)
+                except queue.Empty:
+                    if proc.poll() is not None:
+                        raw_line = None
+                    else:
+                        continue
+                if raw_line is None:
+                    detail = "".join(self._live_stderr[-40:]).strip()
+                    self._close_live_process("unexpected_eof")
+                    raise RuntimeError(
+                        f"Claude CLI live stdio exited unexpectedly: {detail or 'EOF'}"
+                    )
+                lines.append(raw_line)
+                if callable(stream_callback):
+                    self._emit_live_stdout_event(raw_line, stream_callback, live_state)
+                try:
+                    event = json.loads(raw_line)
+                except Exception:
+                    continue
+                if isinstance(event, dict) and str(event.get("type") or "") == "result":
+                    break
+        finally:
+            with self._active_proc_lock:
+                if self._active_proc is proc:
+                    self._active_proc = None
+        return self._parse_cli_output(
+            "".join(lines), stream_callback=None, tool_names=tool_names
+        )
+
+    def _close_live_process(self, reason: str) -> None:
+        proc = self._live_proc
+        self._live_proc = None
+        self._live_stdout = None
+        self._live_fingerprint = ""
+        self._live_fingerprint_parts = {}
+        self._live_sent_message_count = 0
+        self._live_prefix_hash = ""
+        if proc is not None and proc.poll() is None:
+            logger.info("Stopping Claude CLI live stdio pid=%s reason=%s", proc.pid, reason)
+            self._terminate_process_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._terminate_process_group(proc, signal.SIGKILL)
+        tmpdir = self._live_tmpdir
+        self._live_tmpdir = None
+        if tmpdir is not None:
+            tmpdir.cleanup()
+
+    def close(self) -> None:
+        with self._live_lock:
+            self._close_live_process("runtime_close")
+
     def abort_active(self, reason: str = "abort") -> bool:
         """Signal the currently running Claude CLI process, if any.
 
@@ -2206,6 +2594,8 @@ class ClaudeCliRuntime:
             return False
         logger.warning("Aborting active Claude CLI process pid=%s reason=%s", proc.pid, reason)
         self._terminate_process_group(proc, signal.SIGTERM)
+        if proc is self._live_proc:
+            self._live_fingerprint = ""
 
         def _kill_later() -> None:
             time.sleep(2.0)

@@ -1108,6 +1108,7 @@ _PROFILE_FABLE_WORKER_ENV_KEYS = (
     "HERMES_FABLE_TOOL_ROUTER",
     "HERMES_FABLE_TRANSACTIONAL_MCP",
     "HERMES_FABLE_RESUME",
+    "HERMES_FABLE_LIVE_STDIO",
     "HERMES_FABLE_CONTROLLER",
     "HERMES_FABLE_CONTROLLER_MAX_STEPS",
     "HERMES_FABLE_TOOL_WORKER_MODEL",
@@ -4819,6 +4820,13 @@ def _make_agent(
         claude_runtime = getattr(built_agent, "_claude_cli_runtime", None)
         if claude_runtime is not None:
             claude_runtime.resume_fable_sessions = resume_enabled
+    live_stdio_raw = cfg.get("HERMES_FABLE_LIVE_STDIO")
+    if live_stdio_raw is not None:
+        live_stdio_enabled = is_truthy_value(live_stdio_raw)
+        built_agent._fable_live_stdio = live_stdio_enabled
+        claude_runtime = getattr(built_agent, "_claude_cli_runtime", None)
+        if claude_runtime is not None:
+            claude_runtime.live_fable_stdio = live_stdio_enabled
     return built_agent
 
 

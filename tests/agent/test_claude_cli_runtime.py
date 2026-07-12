@@ -1,6 +1,7 @@
 import base64
 import json
 import logging
+import queue
 import subprocess
 import sys
 import threading
@@ -1654,6 +1655,108 @@ def test_runtime_transactional_fable_profile_can_disable_resume(tmp_path, monkey
     assert "--system-prompt" in calls[1]["cmd"]
     assert "first" in calls[1]["input"]
     assert "second" in calls[1]["input"]
+
+
+def test_runtime_fable_live_stdio_reuses_process_and_sends_only_delta(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    class FakeStdin:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, value):
+            self.lines.append(value)
+
+        def flush(self):
+            return None
+
+    fake_proc = SimpleNamespace(stdin=FakeStdin(), pid=1234, poll=lambda: None)
+    output = queue.Queue()
+    output.put('{"type":"result","result":"one","session_id":"live-1"}\n')
+    output.put(
+        '{"type":"result","result":"two","session_id":"live-1",'
+        '"usage":{"input_tokens":20,"cache_read_input_tokens":15}}\n'
+    )
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[],
+        cwd=str(tmp_path),
+        session_key="chat-live",
+        live_fable_stdio=True,
+    )
+
+    def fake_start(**kwargs):
+        runtime._live_proc = fake_proc
+        runtime._live_stdout = output
+        runtime._live_fingerprint = kwargs["fingerprint"]
+
+    first = [
+        {"role": "system", "content": "stable"},
+        {"role": "user", "content": "first"},
+    ]
+    second = first + [
+        {"role": "assistant", "content": "one"},
+        {"role": "user", "content": "second"},
+    ]
+    with patch.object(runtime, "_start_live_process", side_effect=fake_start) as start:
+        runtime.complete(model="claude-fable-5", messages=first, tools=[])
+        response = runtime.complete(model="claude-fable-5", messages=second, tools=[])
+
+    assert start.call_count == 1
+    sent = [json.loads(line)["message"]["content"] for line in fake_proc.stdin.lines]
+    assert "first" in sent[0]
+    assert "second" in sent[1]
+    assert "first" not in sent[1]
+    assert response.choices[0].message.content == "two"
+    assert response.usage.prompt_tokens_details.cached_tokens == 15
+    assert runtime._load_binding()["transport"] == "live-stdio"
+
+
+def test_runtime_fable_live_stdio_policy_block_keeps_process_for_next_turn(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    class FakeStdin:
+        def __init__(self):
+            self.lines = []
+
+        def write(self, value):
+            self.lines.append(value)
+
+        def flush(self):
+            return None
+
+    fake_proc = SimpleNamespace(stdin=FakeStdin(), pid=1234, poll=lambda: None)
+    output = queue.Queue()
+    output.put(
+        '{"type":"result","is_error":true,"session_id":"live-1",'
+        '"result":"Claude Code is unable to respond; blocked under Anthropic usage policy"}\n'
+    )
+    output.put('{"type":"result","result":"recovered","session_id":"live-1"}\n')
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[],
+        cwd=str(tmp_path),
+        session_key="chat-live-policy",
+        live_fable_stdio=True,
+    )
+
+    def fake_start(**kwargs):
+        runtime._live_proc = fake_proc
+        runtime._live_stdout = output
+        runtime._live_fingerprint = kwargs["fingerprint"]
+
+    first = [{"role": "user", "content": "first"}]
+    second = first + [
+        {"role": "assistant", "content": "blocked"},
+        {"role": "user", "content": "continue harmlessly"},
+    ]
+    with patch.object(runtime, "_start_live_process", side_effect=fake_start) as start:
+        refusal = runtime.complete(model="claude-fable-5", messages=first, tools=[])
+        recovered = runtime.complete(model="claude-fable-5", messages=second, tools=[])
+
+    assert start.call_count == 1
+    assert "unable to respond" in refusal.choices[0].message.content
+    assert recovered.choices[0].message.content == "recovered"
 
 
 def test_runtime_transactional_fable_refusal_preserves_parent_and_skips_failed_turn(

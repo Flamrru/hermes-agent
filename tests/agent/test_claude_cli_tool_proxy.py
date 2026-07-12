@@ -160,3 +160,46 @@ def test_interruptible_claude_cli_call_passes_parent_proxy_to_runtime():
     assert response is sentinel
     assert captured["parent_tool_proxy_url"].startswith("http://127.0.0.1:")
     assert captured["parent_tool_proxy_token"]
+
+
+def test_live_session_manager_reuses_runtime_across_rebuilt_agents():
+    from agent import chat_completion_helpers as h
+
+    class FakeRuntime:
+        session_key = "stable-session-key"
+
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class FakeAgent:
+        session_id = "sess-live"
+
+        def __init__(self, marker):
+            self.marker = marker
+
+    h._close_all_claude_cli_live_sessions()
+    first_runtime = FakeRuntime()
+    second_runtime = FakeRuntime()
+    first_agent = FakeAgent("first")
+    second_agent = FakeAgent("second")
+    try:
+        acquired_first, first_proxy = h._acquire_claude_cli_live_session(
+            first_agent, first_runtime, "task-1"
+        )
+        acquired_second, second_proxy = h._acquire_claude_cli_live_session(
+            second_agent, second_runtime, "task-2"
+        )
+
+        assert acquired_first is first_runtime
+        assert acquired_second is first_runtime
+        assert second_proxy is first_proxy
+        assert second_proxy.agent.marker == "second"
+        assert second_proxy.task_id == "task-2"
+        assert second_runtime.closed is False
+    finally:
+        h._close_all_claude_cli_live_sessions()
+
+    assert first_runtime.closed is True

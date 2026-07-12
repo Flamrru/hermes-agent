@@ -15,6 +15,7 @@ import re
 import secrets
 import threading
 import time
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from typing import Any
@@ -93,7 +94,11 @@ class ClaudeCliParentToolProxy:
     """Small loopback HTTP server that executes tools on the parent agent."""
 
     def __init__(self, agent: Any, *, task_id: str | None = None):
-        self.agent = agent
+        self._strong_agent = agent
+        try:
+            self.agent = weakref.proxy(agent)
+        except TypeError:
+            self.agent = agent
         self.task_id = task_id or getattr(agent, "session_id", "") or "claude-cli"
         self.token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
@@ -105,18 +110,47 @@ class ClaudeCliParentToolProxy:
             name="hermes-claude-cli-parent-tool-proxy",
             daemon=True,
         )
+        self._started = False
+        self._closed = False
 
     def __enter__(self) -> "ClaudeCliParentToolProxy":
-        self._thread.start()
-        logger.info("Claude CLI parent tool proxy listening on %s", self.url)
+        self.start(retain_agent=True)
         return self
 
     def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def start(self, *, retain_agent: bool = False) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._thread.start()
+        if not retain_agent:
+            self._strong_agent = None
+        logger.info("Claude CLI parent tool proxy listening on %s", self.url)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
             self._server.shutdown()
         finally:
             self._server.server_close()
-            self._thread.join(timeout=1.0)
+            if self._started:
+                self._thread.join(timeout=1.0)
+
+    def update_agent(self, agent: Any, *, task_id: str | None = None) -> None:
+        """Point a persistent session proxy at the current Hermes agent."""
+        with self._lock:
+            try:
+                self.agent = weakref.proxy(agent)
+                self._strong_agent = None
+            except TypeError:
+                self.agent = agent
+                self._strong_agent = agent
+            if task_id:
+                self.task_id = task_id
 
     def _build_server(self) -> ThreadingHTTPServer:
         proxy = self

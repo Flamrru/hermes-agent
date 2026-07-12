@@ -82,6 +82,7 @@ def test_make_agent_preserves_profile_claude_cli_runtime_for_desktop_model_pick(
         "agent": {"system_prompt": ""},
         "HERMES_FABLE_TRANSACTIONAL_MCP": 1,
         "HERMES_FABLE_RESUME": 0,
+        "HERMES_FABLE_LIVE_STDIO": 1,
         "model": {
             "default": "claude-fable-5",
             "provider": "anthropic",
@@ -119,6 +120,8 @@ def test_make_agent_preserves_profile_claude_cli_runtime_for_desktop_model_pick(
         assert built._claude_cli_runtime.transactional_fable_mcp is True
         assert built._fable_resume is False
         assert built._claude_cli_runtime.resume_fable_sessions is False
+        assert built._fable_live_stdio is True
+        assert built._claude_cli_runtime.live_fable_stdio is True
 
 
 def test_profile_fable_worker_env_carries_transactional_policy(tmp_path: Path):
@@ -126,6 +129,7 @@ def test_profile_fable_worker_env_carries_transactional_policy(tmp_path: Path):
         "HERMES_FABLE_TOOL_ROUTER: 1\n"
         "HERMES_FABLE_TRANSACTIONAL_MCP: 1\n"
         "HERMES_FABLE_RESUME: 0\n"
+        "HERMES_FABLE_LIVE_STDIO: 1\n"
         "HERMES_FABLE_CONTROLLER: 0\n"
         "unrelated: ignored\n",
         encoding="utf-8",
@@ -137,6 +141,7 @@ def test_profile_fable_worker_env_carries_transactional_policy(tmp_path: Path):
         "HERMES_FABLE_TOOL_ROUTER": "1",
         "HERMES_FABLE_TRANSACTIONAL_MCP": "1",
         "HERMES_FABLE_RESUME": "0",
+        "HERMES_FABLE_LIVE_STDIO": "1",
         "HERMES_FABLE_CONTROLLER": "0",
     }
 

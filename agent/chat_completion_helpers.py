@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import atexit
 import threading
 import time
 import uuid
@@ -51,6 +52,66 @@ _OPENROUTER_PROVIDER_SORT_VALUES = {"throughput", "latency", "price"}
 # billing reasons keep their own 60s cooldown (set above); this is the
 # narrower non-rate-limit case.  See issue #24996.
 _FALLBACK_EXHAUSTED_COOLDOWN_S = 5.0
+_CLAUDE_CLI_LIVE_SESSION_TTL_S = 2 * 60 * 60
+_CLAUDE_CLI_LIVE_SESSION_MAX = 64
+_CLAUDE_CLI_LIVE_SESSIONS: dict[str, dict[str, Any]] = {}
+_CLAUDE_CLI_LIVE_SESSIONS_LOCK = threading.RLock()
+
+
+def _close_claude_cli_live_entry(entry: dict[str, Any]) -> None:
+    proxy = entry.get("proxy")
+    close_proxy = getattr(proxy, "close", None)
+    if callable(close_proxy):
+        close_proxy()
+    runtime = entry.get("runtime")
+    close_runtime = getattr(runtime, "close", None)
+    if callable(close_runtime):
+        close_runtime()
+
+
+def _close_all_claude_cli_live_sessions() -> None:
+    with _CLAUDE_CLI_LIVE_SESSIONS_LOCK:
+        entries = list(_CLAUDE_CLI_LIVE_SESSIONS.values())
+        _CLAUDE_CLI_LIVE_SESSIONS.clear()
+    for entry in entries:
+        _close_claude_cli_live_entry(entry)
+
+
+atexit.register(_close_all_claude_cli_live_sessions)
+
+
+def _acquire_claude_cli_live_session(agent: Any, runtime: Any, task_id: str):
+    from agent.claude_cli_tool_proxy import ClaudeCliParentToolProxy
+
+    key = str(getattr(runtime, "session_key", "") or task_id)
+    now = time.monotonic()
+    stale_entries: list[dict[str, Any]] = []
+    with _CLAUDE_CLI_LIVE_SESSIONS_LOCK:
+        for stale_key, entry in list(_CLAUDE_CLI_LIVE_SESSIONS.items()):
+            if now - float(entry.get("last_used") or 0) > _CLAUDE_CLI_LIVE_SESSION_TTL_S:
+                stale_entries.append(_CLAUDE_CLI_LIVE_SESSIONS.pop(stale_key))
+        entry = _CLAUDE_CLI_LIVE_SESSIONS.get(key)
+        if entry is None:
+            if len(_CLAUDE_CLI_LIVE_SESSIONS) >= _CLAUDE_CLI_LIVE_SESSION_MAX:
+                oldest_key = min(
+                    _CLAUDE_CLI_LIVE_SESSIONS,
+                    key=lambda item: float(
+                        _CLAUDE_CLI_LIVE_SESSIONS[item].get("last_used") or 0
+                    ),
+                )
+                stale_entries.append(_CLAUDE_CLI_LIVE_SESSIONS.pop(oldest_key))
+            proxy = ClaudeCliParentToolProxy(agent, task_id=task_id)
+            proxy.start()
+            entry = {"runtime": runtime, "proxy": proxy, "last_used": now}
+            _CLAUDE_CLI_LIVE_SESSIONS[key] = entry
+        else:
+            runtime = entry["runtime"]
+            proxy = entry["proxy"]
+            proxy.update_agent(agent, task_id=task_id)
+            entry["last_used"] = now
+    for stale_entry in stale_entries:
+        _close_claude_cli_live_entry(stale_entry)
+    return runtime, proxy
 
 
 def _ra():
@@ -593,15 +654,39 @@ def interruptible_api_call(agent, api_kwargs: dict):
             try:
                 from agent.claude_cli_tool_proxy import ClaudeCliParentToolProxy
 
-                claude_cli_parent_tool_proxy_cm = ClaudeCliParentToolProxy(
-                    agent,
-                    task_id=str(
-                        getattr(agent, "_current_task_id", "")
-                        or getattr(agent, "session_id", "")
-                        or claude_cli_api_kwargs.get("task_id")
-                        or ""
-                    ),
+                proxy_task_id = str(
+                    getattr(agent, "_current_task_id", "")
+                    or getattr(agent, "session_id", "")
+                    or claude_cli_api_kwargs.get("task_id")
+                    or ""
                 )
+                runtime = getattr(agent, "_claude_cli_runtime", None)
+                persistent_proxy = bool(
+                    getattr(agent, "_fable_live_stdio", False)
+                    or getattr(runtime, "live_fable_stdio", False)
+                )
+                if not persistent_proxy and "fable" in str(getattr(agent, "model", "")).lower():
+                    try:
+                        from agent.fable_tool_router import _setting as _fable_setting
+
+                        persistent_proxy = _fable_setting(
+                            "HERMES_FABLE_LIVE_STDIO", "0"
+                        ).strip().lower() not in {"0", "false", "no", "off"}
+                    except Exception:
+                        logger.debug(
+                            "Could not resolve Fable live stdio proxy policy",
+                            exc_info=True,
+                        )
+                if not persistent_proxy:
+                    claude_cli_parent_tool_proxy_cm = ClaudeCliParentToolProxy(
+                        agent, task_id=proxy_task_id
+                    )
+                else:
+                    runtime, parent_proxy = _acquire_claude_cli_live_session(
+                        agent, runtime, proxy_task_id
+                    )
+                    agent._claude_cli_runtime = runtime
+                    claude_cli_parent_tool_proxy_cm = nullcontext(parent_proxy)
             except Exception:
                 logger.debug("Could not prepare Claude CLI parent tool proxy", exc_info=True)
 

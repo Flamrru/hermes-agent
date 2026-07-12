@@ -3,35 +3,46 @@
 ## Purpose
 
 `fabulous` is the Fable-first Hermes profile. Its job is to use Claude Fable as
-the top-level "CEO" model while keeping direct Hermes tool schemas away from
-Fable. Fable is very expensive and very strong; token efficiency is the main
-design constraint.
+the top-level model through the user's Claude subscription while preserving
+Hermes tools, streaming, conversation continuity, and prompt caching. Fable is
+very expensive and very strong; token efficiency is the main design constraint.
 
 The intended shape:
 
 - Fable understands the user, profile, SOUL, memory, and current conversation.
 - Fable does strategy, judgment, synthesis, and final answers.
-- Fable does not receive raw tool schemas and does not execute tools directly.
-- Fable emits one batched mission when execution is needed.
-- Hermes intercepts the mission and runs an operational worker.
-- The worker uses real Hermes tools and returns a structured executive report.
-- Fable sees the report and either finalizes or asks for one more batched
-  mission.
+- Fable receives the normal Hermes tool surface through a restricted local MCP
+  bridge and can execute tools directly.
+- A single Claude CLI `stream-json` process stays alive per Hermes session.
+- Follow-up turns are sent over stdin; the normal path does not use `--resume`.
+- Opus and Codex remain available for explicit delegation and large missions.
 
-## Why Fable Is Toolless
+## Persistent Claude CLI Transport
 
-Direct Fable + Claude CLI + tool schemas has been fragile. Even harmless tool
-tasks can trigger over-cautious refusals or policy-style blocks. The current
-profile avoids tool mode for Fable entirely.
+Process-per-turn Claude CLI `--resume` was fragile with Fable and MCP tools:
+harmless follow-ups could produce policy-style false positives. Fabulous now
+uses the Claude CLI live-stdio protocol instead:
 
-This is not a fake-tool design. It is a text mission contract:
+1. Hermes starts Claude CLI with `--input-format stream-json` and
+   `--output-format stream-json`.
+2. The process and its Hermes MCP child remain alive for the session.
+3. Hermes sends only each new turn over stdin.
+4. MCP tool results return to the same Fable process and turn.
+5. Policy refusals are treated as completed assistant turns, not provider
+   failures, so Hermes does not duplicate the user request through retries.
+6. If the process dies, the next retry starts fresh from Hermes' persisted
+   history. It does not depend on the rejected `--resume` path.
 
-1. Fable writes a `WORKER_REQUEST` block.
-2. Hermes parses it before user-visible output.
-3. Hermes starts a worker with real Hermes tools.
-4. Worker calls tools such as `read_file`, `write_file`, `terminal`, browser,
-   web, or delegation tools.
-5. Hermes injects a private `WORKER_REPORT` back to Fable.
+Gateway and Desktop may rebuild their Python `AIAgent` wrapper between turns.
+A profile-scoped live-session manager therefore owns the Claude runtime and MCP
+proxy by stable Hermes session key, and rebinds the proxy to the current agent.
+Idle entries close after two hours; the registry is capped at 64 sessions and
+closes the oldest entry before admitting another. Gateway shutdown closes all
+remaining live processes through `atexit`.
+
+The MCP allowlist is still `mcp__hermes__*`; Claude Code native shell/file tools
+remain disabled. Hermes remains the owner of tool execution, callbacks, status
+events, and session persistence.
 
 ## Current Profile Config
 
@@ -46,7 +57,10 @@ Expected config:
 ```text
 model.default = claude-fable-5
 HERMES_FABLE_TOOL_ROUTER = 1
-HERMES_FABLE_CONTROLLER = 1
+HERMES_FABLE_TRANSACTIONAL_MCP = 1
+HERMES_FABLE_RESUME = 0
+HERMES_FABLE_LIVE_STDIO = 1
+HERMES_FABLE_CONTROLLER = 0
 HERMES_FABLE_CONTROLLER_MAX_STEPS = 3
 HERMES_FABLE_TOOL_WORKER_MODEL = claude-opus-4-8
 HERMES_FABLE_TOOL_WORKER_MAX_ITERATIONS = 12
@@ -67,23 +81,26 @@ scarce resource. The normal target is:
 If the task needs more than a couple of Fable-worker rounds, the mission was
 probably cut too small or should become an async/background Hermes task.
 
+`HERMES_FABLE_LIVE_STDIO` is profile-scoped and propagated across Desktop and
+worker boundaries. It must not be enabled globally. `HERMES_FABLE_RESUME=0`
+remains intentional: live stdin continuity replaces process-per-turn resume.
+
 ## Current Implementation Snapshot
 
-As of 2026-07-08, `fabulous` uses this runtime shape:
+As of 2026-07-13, `fabulous` uses this runtime shape:
 
 1. The user talks to Fable (`claude-fable-5`) as the top-level profile model.
-2. Hermes suppresses direct tool schemas for Fable.
-3. Fable either answers directly or emits a single `WORKER_REQUEST`.
-4. Hermes intercepts that request inside the same turn.
-5. Hermes starts an internal Opus worker (`claude-opus-4-8`) as a COO
-   sub-orchestrator.
-6. The Opus worker has real Hermes tools.
-7. The Opus worker can call `delegate_task`.
-8. In this profile, `delegate_task` children are pinned by config to
+2. Hermes starts one persistent Claude CLI process for the Hermes session.
+3. Fable calls real Hermes tools through the local MCP bridge.
+4. Follow-up messages use the same process and send only the delta.
+5. Fable can call `delegate_task` when a mission should go to a worker.
+6. In this profile, normal `delegate_task` children are pinned by config to
    `openai-codex` / `gpt-5.5` / `codex_responses`.
-9. Hermes injects a private `WORKER_REPORT` back to Fable.
-10. Fable synthesizes the final answer or asks for another batched worker round,
-    up to the configured controller max.
+7. Opus remains available for design work and as an explicit sub-orchestrator;
+   the hidden Fable controller is currently disabled.
+
+The older `WORKER_REQUEST` / `FABLE_CONTEXT_PACK` contract below remains a
+supported mission pattern, not the mandatory transport for every tool call.
 
 There is also a recovery path for fragile Fable turns: if Fable answers that it
 has no tools, no workers, or no file access after the user gave a concrete
@@ -122,7 +139,7 @@ to this profile path.
 This is the intended one-layer-under-Opus design. Do not raise the depth unless
 there is a concrete need; deeper trees cost more and are harder to inspect.
 
-## Mission Contract
+## Optional Mission Contract
 
 When Fable needs execution, it should emit exactly one block:
 
@@ -396,7 +413,7 @@ sqlite3 ~/.hermes/profiles/fabulous/state.db \
 Fast rollback for `fabulous` only:
 
 ```bash
-hermes --profile fabulous config set HERMES_FABLE_CONTROLLER 0
+hermes --profile fabulous config set HERMES_FABLE_LIVE_STDIO 0
 ```
 
 Direct Fable tool suppression is controlled separately:
@@ -437,12 +454,19 @@ tail -n 200 ~/.hermes/profiles/fabulous/logs/errors.log
 Expected log signatures:
 
 ```text
-Fable tool router: suppressing direct tool schema
-Fable controller: running worker step=...
-Claude CLI fresh request: model=claude-fable-5 ... tools=0
-Claude CLI fresh request: model=claude-opus-4-8[1m] ... tools=...
+Claude CLI live stdio process started pid=...
+Claude CLI live stdio request: model=claude-fable-5 ... process_reused=False
+Claude CLI live stdio request: model=claude-fable-5 ... process_reused=True
+Claude CLI Hermes MCP tool_call: ... tool=...
+Claude CLI live stdio response: ... cached_tokens=...
 delegate_task ... model=gpt-5.5
 ```
+
+The first turn normally writes the large stable prompt/tool prefix. Healthy
+follow-ups should show `process_reused=True`, `delta_messages=1`, one unchanged
+Claude session id, and high cache-read ratios. A Fable policy block may still
+occur, but it must be returned as that turn's assistant response; the next turn
+must reuse the same process instead of producing `Model provider failed`.
 
 ## Next Build Priorities
 
