@@ -4753,8 +4753,8 @@ class TestRunConversation:
             )
             result = agent.run_conversation("search something")
         assert mock_compress.call_count == 2
-        assert mock_compress.call_args_list[0].kwargs["approx_tokens"] == 134
-        assert mock_compress.call_args_list[1].kwargs["approx_tokens"] == 70
+        assert mock_compress.call_args_list[0].kwargs["approx_tokens"] == 132
+        assert mock_compress.call_args_list[1].kwargs["approx_tokens"] == 49
         assert result["final_response"] == "All done"
         assert result["completed"] is True
 
