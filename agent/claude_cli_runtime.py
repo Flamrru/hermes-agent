@@ -1354,7 +1354,22 @@ class ClaudeCliRuntime:
             and len(request_messages) > sent_count
         )
         fable_model = _is_claude_cli_fable_model(normalized_model)
-        fable_tool_resume_disabled = bool(can_resume and fable_model and tool_names)
+        transactional_fable_mcp = False
+        if fable_model:
+            try:
+                from agent.fable_tool_router import fable_transactional_mcp_enabled
+
+                transactional_fable_mcp = fable_transactional_mcp_enabled(
+                    SimpleNamespace(model=normalized_model, api_mode=CLAUDE_CLI_API_MODE)
+                )
+            except Exception:
+                logger.debug(
+                    "Could not resolve Fable transactional MCP policy",
+                    exc_info=True,
+                )
+        fable_tool_resume_disabled = bool(
+            can_resume and fable_model and tool_names and not transactional_fable_mcp
+        )
         if fable_tool_resume_disabled:
             can_resume = False
             fresh_reason = "fable_tool_resume_disabled"
@@ -1467,6 +1482,31 @@ class ClaudeCliRuntime:
                 and _is_claude_cli_fable_model(normalized_model)
                 and _looks_like_claude_cli_aup_block(exc)
             ):
+                raise
+            if transactional_fable_mcp:
+                self._save_binding(
+                    {
+                        "session_id": resume_session_id,
+                        "sent_message_count": len(request_messages),
+                        "prefix_hash": self._messages_hash(request_messages),
+                        "context_hash": context_hash,
+                        "context_hash_parts": context_hash_parts,
+                        "model": normalized_model,
+                        "runtime_contract_version": _RUNTIME_CONTRACT_VERSION,
+                        "tool_names_hash": tool_names_hash,
+                        "tool_names_count": len(tool_names),
+                        "updated_at": time.time(),
+                        "last_rejected_turn_at": time.time(),
+                    }
+                )
+                logger.warning(
+                    "Claude CLI transactional Fable fork hit Anthropic Usage Policy; "
+                    "preserving parent binding session_id=%s session_key=%s "
+                    "sent_messages=%d",
+                    resume_session_id,
+                    self.session_key,
+                    len(request_messages),
+                )
                 raise
             logger.warning(
                 "Claude CLI Fable resume hit Anthropic Usage Policy block; discarding "
@@ -2096,6 +2136,12 @@ class ClaudeCliRuntime:
             tool_names=tool_names,
         )
         if proc.returncode != 0:
+            failed_session_id = str(output.get("session_id") or "").strip()
+            if fork_session_on_resume and failed_session_id:
+                self._delete_session_jsonl(
+                    failed_session_id,
+                    keep_session_id=resume_session_id or "",
+                )
             if output.get("result") and not output.get("is_error") and not (proc.stderr or "").strip():
                 logger.warning(
                     "Claude CLI exited with code %s after producing a result; "
@@ -2106,6 +2152,12 @@ class ClaudeCliRuntime:
             detail = (proc.stderr or "").strip() or output.get("result") or f"exit code {proc.returncode}"
             raise RuntimeError(f"Claude CLI request failed: {detail}")
         if output.get("is_error"):
+            failed_session_id = str(output.get("session_id") or "").strip()
+            if fork_session_on_resume and failed_session_id:
+                self._delete_session_jsonl(
+                    failed_session_id,
+                    keep_session_id=resume_session_id or "",
+                )
             raise RuntimeError(f"Claude CLI request failed: {output.get('result') or 'unknown error'}")
         return output, output.get("session_id") or resume_session_id or fresh_session_id
 

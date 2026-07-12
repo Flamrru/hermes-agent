@@ -1,9 +1,8 @@
 """Fable tool routing policy.
 
-Claude Fable can answer normal text turns through Claude Code resume, but the
-combination of Fable + Claude Code resume/fork + MCP tool execution can trigger
-false Anthropic Usage Policy blocks. Keep Fable text-only and, when a turn
-clearly needs tool work, run that work in a separate Opus child agent.
+Profiles can either keep the legacy text-only Fable -> Opus worker route or
+opt into transactional direct MCP. Transactional turns fork the last known-good
+Claude session, so a provider refusal cannot poison the promoted context.
 """
 
 from __future__ import annotations
@@ -24,6 +23,13 @@ _DEFAULT_CONTROLLER_MAX_STEPS = 3
 _DIRECT_INJECT_MAX_CHARS = 32_000
 _DIRECT_INJECT_MAX_FILES = 3
 _FABLE_RUN_LEDGER_DIR = "fable_runs"
+_TRANSACTIONAL_REFUSAL_CONTEXT_MARKER = (
+    "Der letzte gute Fable-Kontext wurde unverändert erhalten."
+)
+_EXPLICIT_OPUS_CHOICE_RE = re.compile(
+    r"(?is)^\s*(?:opus|mit\s+opus|lass\s+opus(?:\s+das)?\s+machen|"
+    r"use\s+opus|let\s+opus\s+handle\s+it)\s*[.!]?\s*$"
+)
 _WORKER_REQUEST_RE = re.compile(
     r"(?is)<\s*WORKER_REQUEST\b[^>]*>(.*?)<\s*/\s*WORKER_REQUEST\s*>"
 )
@@ -145,6 +151,18 @@ def fable_tool_policy_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def fable_transactional_mcp_enabled(agent: Any = None) -> bool:
+    raw = _setting("HERMES_FABLE_TRANSACTIONAL_MCP", "").strip().lower()
+    if raw not in {"1", "true", "yes", "on"}:
+        return False
+    if agent is None:
+        return True
+    return (
+        is_fable_model(getattr(agent, "model", None))
+        and str(getattr(agent, "api_mode", "") or "").strip().lower() == "claude_cli"
+    )
+
+
 def fable_controller_enabled(agent: Any = None) -> bool:
     raw = _setting("HERMES_FABLE_CONTROLLER", "").strip().lower()
     return (
@@ -160,9 +178,44 @@ def fable_controller_max_steps() -> int:
 def should_disable_direct_fable_tools(agent: Any) -> bool:
     return (
         fable_tool_policy_enabled()
+        and not fable_transactional_mcp_enabled(agent)
         and is_fable_model(getattr(agent, "model", None))
         and str(getattr(agent, "api_mode", "") or "").strip().lower() == "claude_cli"
     )
+
+
+def transactional_refusal_recovery_hint() -> str:
+    return (
+        f"{_TRANSACTIONAL_REFUSAL_CONTEXT_MARKER}\n"
+        "Du entscheidest, wie es weitergeht:\n"
+        "- Formuliere den Auftrag neu, um ihn erneut mit Fable zu versuchen.\n"
+        "- Antworte exakt mit `Opus`, damit Opus nur diesen abgelehnten Turn "
+        "sichtbar bearbeitet.\n"
+        "- Sende einen neuen Auftrag, um mit Fable vom letzten guten Stand "
+        "weiterzumachen."
+    )
+
+
+def _explicit_opus_refusal_request(
+    user_message: Any,
+    messages: list[dict[str, Any]],
+) -> str:
+    if not _EXPLICIT_OPUS_CHOICE_RE.fullmatch(str(user_message or "")):
+        return ""
+    if len(messages) < 3:
+        return ""
+    current_idx = len(messages) - 1
+    while current_idx >= 0 and messages[current_idx].get("role") != "user":
+        current_idx -= 1
+    if current_idx < 2:
+        return ""
+    refusal = messages[current_idx - 1]
+    refused_user = messages[current_idx - 2]
+    if refusal.get("role") != "assistant" or refused_user.get("role") != "user":
+        return ""
+    if _TRANSACTIONAL_REFUSAL_CONTEXT_MARKER not in str(refusal.get("content") or ""):
+        return ""
+    return str(refused_user.get("content") or "").strip()
 
 
 def fable_system_policy_text(agent: Any = None) -> str:
@@ -358,6 +411,43 @@ def maybe_run_fable_tool_worker(
     task_id: str,
 ) -> str:
     """Return API-only context from an Opus tool worker, or an empty string."""
+    if fable_transactional_mcp_enabled(agent):
+        refused_request = _explicit_opus_refusal_request(user_message, messages)
+        if not refused_request:
+            return ""
+        worker_model = _setting("HERMES_FABLE_TOOL_WORKER_MODEL", "").strip() or _DEFAULT_WORKER_MODEL
+        max_iterations = _setting_int("HERMES_FABLE_TOOL_WORKER_MAX_ITERATIONS", 12)
+        logger.info(
+            "Fable transactional MCP: user explicitly selected visible Opus worker "
+            "model=%s parent_session_id=%s task_id=%s",
+            worker_model,
+            getattr(agent, "session_id", "") or "",
+            task_id,
+        )
+        try:
+            report = _run_opus_tool_worker(
+                agent,
+                user_message=refused_request,
+                messages=messages,
+                task_id=task_id,
+                worker_model=worker_model,
+                max_iterations=max_iterations,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Fable transactional MCP explicit Opus worker failed: %s",
+                exc,
+                exc_info=True,
+            )
+            report = json.dumps(
+                {
+                    "status": "error",
+                    "error": f"Explicit Opus worker failed: {exc}",
+                },
+                ensure_ascii=False,
+            )
+        agent._fable_explicit_opus_response = str(report or "").strip()
+        return ""
     if not should_disable_direct_fable_tools(agent):
         return ""
     if fable_controller_enabled(agent):

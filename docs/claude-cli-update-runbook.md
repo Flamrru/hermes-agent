@@ -3585,6 +3585,60 @@ Follow-up Fable observation in `claude2`:
   and
   `tests/agent/test_claude_cli_runtime.py::test_runtime_non_fable_resume_policy_block_is_not_retried`.
 
+## 2026-07-12 - Fabulous Transactional Direct MCP
+
+The `fabulous` profile now uses Fable directly with the normal Hermes MCP tool
+surface. This replaces the mandatory Fable -> Opus controller for routine tool
+turns while keeping Opus available only after an explicit user choice.
+
+Profile-scoped configuration:
+
+```yaml
+HERMES_FABLE_TOOL_ROUTER: 1
+HERMES_FABLE_TRANSACTIONAL_MCP: 1
+HERMES_FABLE_CONTROLLER: 0
+HERMES_FABLE_TOOL_WORKER_MODEL: claude-opus-4-8
+```
+
+Transactional invariant:
+
+- A fresh Fable turn creates the initial Claude session normally.
+- Every resumed Fable turn uses `--resume <last-good-session>` together with
+  `--fork-session`, including tool-enabled turns.
+- The request sends only the new Hermes message delta. The stable system prompt,
+  prior transcript, and Claude prompt cache remain owned by the parent session.
+- A successful child session is atomically saved as the new active binding.
+- An Anthropic Usage Policy refusal never deletes the parent binding and never
+  retries the full Hermes history in a fresh Claude session. Hermes advances its
+  sent-message checkpoint past the refused user turn, keeps the parent Claude
+  session active, and returns a visible choice to retry Fable, select Opus for
+  that one turn, or continue with a different Fable request.
+- Replying exactly `Opus` after that visible refusal runs the existing Opus tool
+  worker against the refused request. Opus activity remains visible through the
+  existing worker status relay, and the Opus result is returned directly for
+  that turn; Fable is not called again. The next ordinary Fable turn absorbs
+  the visible `Opus` control turn and response as a small safe delta. Opus is
+  never selected automatically.
+- If Claude reports the rejected fork session id, Hermes deletes that child
+  JSONL while explicitly protecting the parent transcript.
+
+Live validation before rollout used the real Fabulous system prompt, all 39
+available Hermes MCP tools, and a session measured by Claude `/context` from
+328.7k through 355.9k active tokens. Five successful transactional forks kept
+every parent transcript byte-identical. A concentrated educational-biology turn
+produced a real Fable AUP refusal in a separate child; the next safe fork resumed
+from the unchanged parent, used MCP tools, preserved cache reuse, edited and
+verified an HTML artifact, and survived a new runtime/client attach.
+
+Required regression tests:
+
+```text
+tests/agent/test_fable_tool_router.py
+tests/agent/test_claude_cli_runtime.py::test_runtime_transactional_fable_tool_followup_forks_and_promotes
+tests/agent/test_claude_cli_runtime.py::test_runtime_transactional_fable_refusal_preserves_parent_and_skips_failed_turn
+tests/run_agent/test_run_agent.py::TestRetryExhaustion::test_content_policy_exception_closes_turn_with_assistant
+```
+
 ## 2026-07-06 - Nested `hermes chat` Guard for Agent Terminal Runs
 
 Observed failure: during Recraft logo exploration, the active Hermes agent

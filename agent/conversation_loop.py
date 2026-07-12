@@ -707,6 +707,20 @@ _CONTENT_POLICY_RECOVERY_HINT = (
 )
 
 
+def _content_policy_recovery_hint(agent: Any) -> str:
+    try:
+        from agent.fable_tool_router import (
+            fable_transactional_mcp_enabled,
+            transactional_refusal_recovery_hint,
+        )
+
+        if fable_transactional_mcp_enabled(agent):
+            return transactional_refusal_recovery_hint()
+    except Exception:
+        logger.debug("Could not resolve transactional Fable refusal guidance", exc_info=True)
+    return _CONTENT_POLICY_RECOVERY_HINT
+
+
 def _append_content_policy_blocked_assistant(
     messages: List[Dict],
     final_response: str,
@@ -726,6 +740,17 @@ def _append_content_policy_blocked_assistant(
         if str(messages[-1].get("content") or "").strip() == text:
             return
     messages.append({"role": "assistant", "content": text})
+
+
+def _last_user_message_index(messages: List[Dict], fallback: int) -> int:
+    return next(
+        (
+            idx
+            for idx in range(len(messages) - 1, -1, -1)
+            if messages[idx].get("role") == "user"
+        ),
+        fallback,
+    )
 
 
 def _content_policy_blocked_result(
@@ -862,6 +887,7 @@ def run_conversation(
     _plugin_user_context = _ctx.plugin_user_context
     _ext_prefetch_cache = _ctx.ext_prefetch_cache
     _fable_tool_worker_context = ""
+    agent._fable_explicit_opus_response = ""
     try:
         from agent.fable_tool_router import maybe_run_fable_tool_worker
 
@@ -915,6 +941,41 @@ def run_conversation(
             messages=messages,
             effective_task_id=effective_task_id,
             should_review_memory=_should_review_memory,
+        )
+
+    _explicit_opus_response = str(
+        getattr(agent, "_fable_explicit_opus_response", "") or ""
+    ).strip()
+    if _explicit_opus_response:
+        final_response = _explicit_opus_response
+        messages.append(
+            {
+                "role": "assistant",
+                "content": final_response,
+                "_fable_explicit_opus": True,
+            }
+        )
+        _turn_exit_reason = "fable_explicit_opus_response"
+        from agent.turn_finalizer import finalize_turn
+
+        return finalize_turn(
+            agent,
+            final_response=final_response,
+            api_call_count=api_call_count,
+            interrupted=interrupted,
+            failed=failed,
+            messages=messages,
+            conversation_history=conversation_history,
+            effective_task_id=effective_task_id,
+            turn_id=turn_id,
+            user_message=user_message,
+            original_user_message=original_user_message,
+            current_turn_user_idx=current_turn_user_idx,
+            _should_review_memory=_should_review_memory,
+            _turn_exit_reason=_turn_exit_reason,
+            _pending_verification_response=_pending_verification_response,
+            count_claude_cli_internal_tool_iterations=_claude_cli_internal_tool_iteration_count,
+            mark_skill_review_cursor=_mark_skill_review_cursor,
         )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
@@ -1066,6 +1127,15 @@ def run_conversation(
                 agent.session_id or "-",
             )
 
+        # Sequence repair may merge or remove rows before the current user
+        # message. Ephemeral memory/plugin/worker context must follow the
+        # repaired turn, not the stale pre-repair list index captured by
+        # build_turn_context.
+        api_current_turn_user_idx = _last_user_message_index(
+            messages,
+            current_turn_user_idx,
+        )
+
         api_messages = []
         for idx, msg in enumerate(messages):
             api_msg = msg.copy()
@@ -1075,7 +1145,7 @@ def run_conversation(
             # with target="user_message" (the default).  Both are
             # API-call-time only — the original message in `messages` is
             # never mutated, so nothing leaks into session persistence.
-            if idx == current_turn_user_idx and msg.get("role") == "user":
+            if idx == api_current_turn_user_idx and msg.get("role") == "user":
                 _injections = []
                 if _ext_prefetch_cache:
                     _fenced = build_memory_context_block(_ext_prefetch_cache)
@@ -2056,7 +2126,7 @@ def run_conversation(
                         "⚠️  The model declined to respond to this request "
                         "(safety refusal — not a Hermes/gateway failure).\n\n"
                         f"{_refusal_detail}\n\n"
-                        f"{_CONTENT_POLICY_RECOVERY_HINT}"
+                        f"{_content_policy_recovery_hint(agent)}"
                     )
 
                     _append_content_policy_blocked_assistant(
@@ -4224,7 +4294,7 @@ def run_conversation(
                             "⚠️  The model provider's safety filter blocked this request "
                             "(not a Hermes/gateway failure).\n\n"
                             f"Provider message: {_nonretryable_summary}\n\n"
-                            f"{_CONTENT_POLICY_RECOVERY_HINT}"
+                            f"{_content_policy_recovery_hint(agent)}"
                         )
                         _append_content_policy_blocked_assistant(
                             messages,

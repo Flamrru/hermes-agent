@@ -5532,6 +5532,39 @@ class TestRetryExhaustion:
         agent.compression_enabled = False
         agent.save_trajectories = False
 
+    def test_repaired_turn_context_targets_last_user_message(self):
+        from agent.conversation_loop import _last_user_message_index
+
+        repaired_messages = [
+            {"role": "user", "content": "older"},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": "current"},
+        ]
+
+        assert _last_user_message_index(repaired_messages, fallback=9) == 2
+        assert _last_user_message_index([], fallback=9) == 9
+
+    def test_explicit_opus_response_bypasses_fable_main_call(self, agent):
+        self._setup_agent(agent)
+
+        def fake_router(active_agent, **kwargs):
+            active_agent._fable_explicit_opus_response = "OPUS_DIRECT_RESULT"
+            return ""
+
+        with (
+            patch("agent.fable_tool_router.maybe_run_fable_tool_worker", side_effect=fake_router),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("Opus")
+
+        assert result.get("final_response") == "OPUS_DIRECT_RESULT"
+        assert result.get("completed") is True
+        assert result["messages"][-1]["content"] == "OPUS_DIRECT_RESULT"
+        assert result["messages"][-1]["_fable_explicit_opus"] is True
+        agent.client.chat.completions.create.assert_not_called()
+
     @staticmethod
     def _make_fast_time_mock():
         """Return a mock time module where sleep loops exit instantly."""

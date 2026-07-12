@@ -1571,6 +1571,133 @@ def test_runtime_fable_tool_enabled_followup_uses_fresh_session(tmp_path, monkey
     assert "Fable tool-enabled resume disabled" in caplog.text
 
 
+def test_runtime_transactional_fable_tool_followup_forks_and_promotes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HERMES_FABLE_TRANSACTIONAL_MCP", "1")
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        session_id = "sess-parent" if len(calls) == 1 else "sess-child"
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f'{{"type":"result","result":"ok {len(calls)}",'
+                f'"session_id":"{session_id}"}}\n'
+            ),
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    tools = [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "second"},
+    ]
+
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(model="claude-fable-5", messages=first_messages, tools=tools)
+        runtime.complete(model="claude-fable-5", messages=second_messages, tools=tools)
+
+    assert calls[1]["cmd"][calls[1]["cmd"].index("--resume") + 1] == "sess-parent"
+    assert "--fork-session" in calls[1]["cmd"]
+    assert "--system-prompt" not in calls[1]["cmd"]
+    assert "second" in calls[1]["input"]
+    assert "first" not in calls[1]["input"]
+    assert runtime._load_binding()["session_id"] == "sess-child"
+
+
+def test_runtime_transactional_fable_refusal_preserves_parent_and_skips_failed_turn(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("HERMES_FABLE_TRANSACTIONAL_MCP", "1")
+    calls = []
+    rejected_transcript = (
+        tmp_path
+        / "user-home"
+        / ".claude"
+        / "projects"
+        / "-tmp-project"
+        / "sess-rejected.jsonl"
+    )
+    aup_error = (
+        "API Error: Claude Code is unable to respond to this request, which appears "
+        "to violate our Usage Policy."
+    )
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        if len(calls) == 1:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='{"type":"result","result":"ok 1","session_id":"sess-parent"}\n',
+                stderr="",
+            )
+        if len(calls) == 2:
+            rejected_transcript.parent.mkdir(parents=True, exist_ok=True)
+            rejected_transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+            return SimpleNamespace(
+                returncode=1,
+                stdout='{"type":"system","session_id":"sess-rejected"}\n',
+                stderr=aup_error,
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout='{"type":"result","result":"recovered","session_id":"sess-recovered"}\n',
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(command="claude", args=[], cwd=str(tmp_path), session_key="chat-1")
+    tools = [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    refused_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "blocked biology turn"},
+    ]
+    recovery_messages = refused_messages + [
+        {
+            "role": "assistant",
+            "content": "Der letzte gute Fable-Kontext wurde unverändert erhalten.",
+        },
+        {"role": "user", "content": "safe recovery turn"},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="agent.claude_cli_runtime"):
+        with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+            runtime.complete(model="claude-fable-5", messages=first_messages, tools=tools)
+            with pytest.raises(RuntimeError, match="Usage Policy"):
+                runtime.complete(model="claude-fable-5", messages=refused_messages, tools=tools)
+            binding_after_refusal = runtime._load_binding()
+            response = runtime.complete(
+                model="claude-fable-5",
+                messages=recovery_messages,
+                tools=tools,
+            )
+
+    assert len(calls) == 3
+    assert binding_after_refusal["session_id"] == "sess-parent"
+    assert binding_after_refusal["sent_message_count"] == len(refused_messages)
+    assert not rejected_transcript.exists()
+    assert calls[2]["cmd"][calls[2]["cmd"].index("--resume") + 1] == "sess-parent"
+    assert "--fork-session" in calls[2]["cmd"]
+    assert "safe recovery turn" in calls[2]["input"]
+    assert "blocked biology turn" not in calls[2]["input"]
+    assert "letzte gute Fable-Kontext" not in calls[2]["input"]
+    assert response.choices[0].message.content == "recovered"
+    assert runtime._load_binding()["session_id"] == "sess-recovered"
+    assert "preserving parent binding" in caplog.text
+    assert "retrying once fresh" not in caplog.text
+
+
 def test_runtime_fable_fork_resume_policy_block_retries_once_fresh(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     calls = []

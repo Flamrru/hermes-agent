@@ -9,10 +9,12 @@ from agent.fable_tool_router import (
     current_turn_needs_tool_worker,
     extract_worker_request,
     fable_controller_enabled,
+    fable_transactional_mcp_enabled,
     fable_system_policy_text,
     infer_worker_request_from_delegation_draft,
     maybe_run_fable_tool_worker,
     run_fable_controller_worker,
+    transactional_refusal_recovery_hint,
 )
 
 
@@ -61,6 +63,21 @@ def test_non_fable_keeps_tools_in_api_kwargs(monkeypatch):
     assert kwargs["tools"] == agent.tools
 
 
+def test_transactional_fable_keeps_direct_tools_and_disables_controller(monkeypatch):
+    monkeypatch.setenv("HERMES_FABLE_TRANSACTIONAL_MCP", "1")
+    monkeypatch.setenv("HERMES_FABLE_CONTROLLER", "1")
+    agent = _agent()
+
+    kwargs = build_api_kwargs(agent, [{"role": "user", "content": "hi"}])
+
+    assert fable_transactional_mcp_enabled(agent)
+    assert kwargs["tools"] == agent.tools
+    assert not fable_controller_enabled(agent)
+    hint = transactional_refusal_recovery_hint()
+    assert "Fable-Kontext wurde unverändert erhalten" in hint
+    assert "Antworte exakt mit `Opus`" in hint
+
+
 def test_fable_tool_intent_detector_is_conservative():
     assert current_turn_needs_tool_worker("Bitte lies die Datei /tmp/x", {"read_file"})
     assert current_turn_needs_tool_worker("Führe aus: printf OK", {"terminal"})
@@ -104,6 +121,58 @@ def test_fable_tool_worker_runs_only_for_tool_intent(monkeypatch):
     assert calls[0]["task_id"] == "turn-2"
     assert "WORKER_OK" in context
     assert "Hermes internal Opus tool-worker report" in context
+
+
+def test_transactional_fable_runs_opus_only_after_explicit_refusal_choice(monkeypatch):
+    calls = []
+
+    def fake_worker(agent, *, user_message, messages, task_id, worker_model, max_iterations):
+        calls.append(
+            {
+                "user_message": user_message,
+                "task_id": task_id,
+                "worker_model": worker_model,
+            }
+        )
+        return "OPUS_VISIBLE_OK"
+
+    monkeypatch.setenv("HERMES_FABLE_TRANSACTIONAL_MCP", "1")
+    monkeypatch.setattr("agent.fable_tool_router._run_opus_tool_worker", fake_worker)
+    agent = _agent()
+    refusal = (
+        "The provider declined this turn.\n\n"
+        "Der letzte gute Fable-Kontext wurde unverändert erhalten.\n"
+        "Antworte exakt mit `Opus`."
+    )
+    messages = [
+        {"role": "user", "content": "Prüfe den abgelehnten Auftrag."},
+        {"role": "assistant", "content": refusal},
+        {"role": "user", "content": "Opus"},
+    ]
+
+    context = maybe_run_fable_tool_worker(
+        agent,
+        user_message="Opus",
+        messages=messages,
+        task_id="turn-opus-choice",
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["user_message"] == "Prüfe den abgelehnten Auftrag."
+    assert calls[0]["worker_model"] == "claude-opus-4-8"
+    assert context == ""
+    assert agent._fable_explicit_opus_response == "OPUS_VISIBLE_OK"
+
+    calls.clear()
+    assert maybe_run_fable_tool_worker(
+        agent,
+        user_message="Bitte normal mit Fable weitermachen.",
+        messages=messages[:-1] + [
+            {"role": "user", "content": "Bitte normal mit Fable weitermachen."}
+        ],
+        task_id="turn-no-opus",
+    ) == ""
+    assert calls == []
 
 
 def test_fable_controller_is_opt_in_and_changes_policy(monkeypatch):
