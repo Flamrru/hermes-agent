@@ -3760,10 +3760,10 @@ direct DB audit confirmed that both user turns, native tool results,
 Claude-CLI shadow audit rows, and both assistant finals were persisted. The
 shadow rows remain audit-only and are excluded from replay as intended.
 
-Profile warning: `fabulator` and `fabulous` currently hash to the same Telegram
-bot token. Hermes correctly permits both profile processes, but Telegram only
-permits one poller per token; `fabulator` owns the connected poller and
-`fabulous` logs token-in-use retries. Do not delete either profile. To make
-both external bots live simultaneously, configure a distinct Telegram token
-for one profile; otherwise keep one profile Desktop/TUI-only or stop its
-long-lived gateway deliberately.
+Telegram profile ownership: `fabulator` and `fabulous` share the same Telegram
+bot token, so only one profile may poll it. Telegram is intentionally disabled
+in `~/.hermes/profiles/fabulator/config.yaml` and enabled in
+`~/.hermes/profiles/fabulous/config.yaml`. Both profile gateways may remain
+running: `fabulator` serves no messaging platform and continues only for cron
+work, while `fabulous` owns the Telegram poller. Do not re-enable Telegram in
+`fabulator` unless it first receives a distinct bot token.
