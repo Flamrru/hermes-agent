@@ -250,6 +250,11 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
     # transcript and breaks prompt-prefix cache reuse on later turns. (#55733)
     "_verification_stop_synthetic",
     "_pre_verify_synthetic",
+    # Fable controller mode appends an assistant WORKER_REQUEST and a user
+    # WORKER_REPORT to drive an internal multi-step worker loop. Those turns are
+    # execution scaffolding for the current request, not durable user-visible
+    # transcript.
+    "_fable_controller_synthetic",
 )
 
 

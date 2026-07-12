@@ -888,6 +888,7 @@ def run_conversation(
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
     compression_attempts = 0
+    _fable_controller_steps = 0
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
     # Last composed answer intentionally held back by a verification gate. If
     # that continuation consumes the remaining budget, this is the best
@@ -1131,10 +1132,18 @@ def run_conversation(
         if agent.ephemeral_system_prompt:
             effective_system = (effective_system + "\n\n" + agent.ephemeral_system_prompt).strip()
         try:
-            from agent.fable_tool_router import fable_system_policy_text, should_disable_direct_fable_tools
+            from agent.fable_tool_router import (
+                fable_controller_enabled,
+                fable_system_policy_text,
+                should_disable_direct_fable_tools,
+            )
 
             if should_disable_direct_fable_tools(agent):
-                effective_system = (effective_system + "\n\n" + fable_system_policy_text()).strip()
+                _fable_policy = fable_system_policy_text(agent)
+                if fable_controller_enabled(agent):
+                    effective_system = (_fable_policy + "\n\n" + effective_system).strip()
+                else:
+                    effective_system = (effective_system + "\n\n" + _fable_policy).strip()
         except Exception:
             logger.debug("Fable tool router system policy check failed", exc_info=True)
         if effective_system:
@@ -5383,6 +5392,80 @@ def run_conversation(
                     final_response = "(empty)"
                     break
                 
+                try:
+                    from agent.fable_tool_router import (
+                        extract_worker_request,
+                        fable_controller_enabled,
+                        fable_controller_max_steps,
+                        infer_worker_request_from_delegation_draft,
+                        run_fable_controller_worker,
+                    )
+
+                    _worker_request = extract_worker_request(final_response)
+                    _fable_controller_active = fable_controller_enabled(agent)
+                    _worker_request_inferred = False
+                    if not _worker_request and _fable_controller_active:
+                        _worker_request = infer_worker_request_from_delegation_draft(
+                            final_response,
+                            messages,
+                        )
+                        if _worker_request:
+                            _worker_request_inferred = True
+                            logger.info(
+                                "Fable controller: inferred worker request from delegation draft "
+                                "session=%s",
+                                getattr(agent, "session_id", "") or "",
+                            )
+                    if _worker_request and _fable_controller_active:
+                        _max_controller_steps = fable_controller_max_steps()
+                        if _fable_controller_steps >= _max_controller_steps:
+                            final_response = (
+                                "Fable controller stopped after "
+                                f"{_max_controller_steps} worker round(s) without "
+                                "a final answer. Please narrow the task or continue "
+                                "with a more specific next step."
+                            )
+                            assistant_message.content = final_response
+                        else:
+                            _fable_controller_steps += 1
+                            final_msg = agent._build_assistant_message(
+                                assistant_message,
+                                finish_reason,
+                            )
+                            final_msg["_fable_controller_synthetic"] = True
+                            if _worker_request_inferred:
+                                final_msg["content"] = (
+                                    "<WORKER_REQUEST>\n"
+                                    f"{_worker_request}\n"
+                                    "</WORKER_REQUEST>"
+                                )
+                            messages.append(final_msg)
+                            agent._emit_status(
+                                f"↻ Fable requested worker round "
+                                f"{_fable_controller_steps}/{_max_controller_steps}"
+                            )
+                            _worker_context = run_fable_controller_worker(
+                                agent,
+                                worker_request=_worker_request,
+                                messages=messages,
+                                task_id=effective_task_id,
+                                step=_fable_controller_steps,
+                                max_steps=_max_controller_steps,
+                            )
+                            messages.append({
+                                "role": "user",
+                                "content": _worker_context,
+                                "_fable_controller_synthetic": True,
+                            })
+                            agent._session_messages = messages
+                            continue
+                except Exception as _fable_controller_exc:
+                    logger.warning(
+                        "Fable controller worker round failed; continuing with model response: %s",
+                        _fable_controller_exc,
+                        exc_info=True,
+                    )
+
                 # Reset retry counter/signature on successful content
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0

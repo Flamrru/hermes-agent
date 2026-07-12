@@ -294,6 +294,11 @@ _EXTRA_ENV_KEYS = frozenset({
     # them for existing users (gateway reads them as a back-compat fallback),
     # without surfacing them in user-facing OPTIONAL_ENV_VARS listings.
     "HERMES_TOOL_PROGRESS", "HERMES_TOOL_PROGRESS_MODE",
+    # Fable controller/tool-router profile switches. These are intentionally
+    # env-scoped so a profile can opt in without changing global Hermes config.
+    "HERMES_FABLE_TOOL_ROUTER", "HERMES_FABLE_CONTROLLER",
+    "HERMES_FABLE_CONTROLLER_MAX_STEPS",
+    "HERMES_FABLE_TOOL_WORKER_MODEL", "HERMES_FABLE_TOOL_WORKER_MAX_ITERATIONS",
     "WHATSAPP_MODE", "WHATSAPP_ENABLED",
     "MATTERMOST_HOME_CHANNEL", "MATTERMOST_HOME_CHANNEL_NAME", "MATTERMOST_REPLY_MODE",
     "MATRIX_PASSWORD", "MATRIX_ENCRYPTION", "MATRIX_DEVICE_ID", "MATRIX_HOME_ROOM",

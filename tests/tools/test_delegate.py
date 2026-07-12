@@ -2910,6 +2910,57 @@ class TestOrchestratorRoleBehavior(unittest.TestCase):
                           parent_agent=parent)
             self.assertIn("delegation", MockAgent.call_args[1]["enabled_toolsets"])
 
+    def test_nested_child_uses_parent_delegation_config_override(self):
+        """A profile-scoped orchestrator must pass its delegation route down.
+
+        Regression coverage for Fabulous: Fable starts an Opus COO worker, then
+        Opus calls delegate_task.  The nested child must keep the profile's
+        Codex/GPT-5.5 route instead of falling back to stale global config such
+        as a missing Copilot ACP binary.
+        """
+        parent = _make_mock_parent(depth=1)
+        parent.enabled_toolsets = ["terminal", "file", "delegation"]
+        parent._delegation_config_override = {
+            "provider": "openai-codex",
+            "model": "gpt-5.5",
+            "api_mode": "codex_responses",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "max_spawn_depth": 2,
+            "max_concurrent_children": 3,
+        }
+        seen = {}
+
+        def fake_resolve(cfg, parent_agent):
+            seen["cfg"] = dict(cfg)
+            return {
+                "provider": cfg.get("provider"),
+                "base_url": cfg.get("base_url"),
+                "api_key": "codex-token",
+                "api_mode": cfg.get("api_mode"),
+                "model": cfg.get("model"),
+            }
+
+        with patch(
+            "tools.delegate_tool._resolve_delegation_credentials",
+            side_effect=fake_resolve,
+        ), patch("run_agent.AIAgent") as MockAgent:
+            mock_child = _make_role_mock_child()
+            MockAgent.return_value = mock_child
+
+            delegate_task(goal="run leaf work", parent_agent=parent)
+
+        kwargs = MockAgent.call_args[1]
+        self.assertEqual(seen["cfg"]["provider"], "openai-codex")
+        self.assertEqual(kwargs["provider"], "openai-codex")
+        self.assertEqual(kwargs["base_url"], "https://chatgpt.com/backend-api/codex")
+        self.assertEqual(kwargs["api_mode"], "codex_responses")
+        self.assertEqual(kwargs["model"], "gpt-5.5")
+        self.assertEqual(
+            mock_child._delegation_config_override["provider"],
+            "openai-codex",
+        )
+        self.assertNotIn("delegation", kwargs["enabled_toolsets"])
+
 
 class TestOrchestratorEndToEnd(unittest.TestCase):
     """End-to-end: parent -> orchestrator -> two-leaf nested orchestration.

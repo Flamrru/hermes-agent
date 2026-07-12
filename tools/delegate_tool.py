@@ -195,6 +195,26 @@ def _unregister_subagent(subagent_id: str) -> None:
         _active_subagents.pop(subagent_id, None)
 
 
+def register_active_subagent(record: Dict[str, Any]) -> None:
+    """Register a non-delegate_task child in the shared TUI subagent registry."""
+    _register_subagent(record)
+
+
+def update_active_subagent(subagent_id: str, **updates: Any) -> None:
+    """Patch a live subagent registry record if it still exists."""
+    if not subagent_id:
+        return
+    with _active_subagents_lock:
+        record = _active_subagents.get(subagent_id)
+        if record is not None:
+            record.update(updates)
+
+
+def unregister_active_subagent(subagent_id: str) -> None:
+    """Remove a child from the shared TUI subagent registry."""
+    _unregister_subagent(subagent_id)
+
+
 def interrupt_subagent(subagent_id: str) -> bool:
     """Request that a single running subagent stop at its next iteration boundary.
 
@@ -367,7 +387,7 @@ def _normalize_role(r: Optional[str]) -> str:
     return "leaf"
 
 
-def _get_max_concurrent_children() -> int:
+def _get_max_concurrent_children(cfg: Optional[Dict[str, Any]] = None) -> int:
     """Read delegation.max_concurrent_children from config, falling back to
     DELEGATION_MAX_CONCURRENT_CHILDREN env var, then the default (3).
 
@@ -376,7 +396,7 @@ def _get_max_concurrent_children() -> int:
     Uses the same ``_load_config()`` path that the rest of ``delegate_task``
     uses, keeping config priority consistent (config.yaml > env > default).
     """
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     val = cfg.get("max_concurrent_children")
     if val is not None:
         try:
@@ -411,7 +431,7 @@ def _get_max_concurrent_children() -> int:
 _LEGACY_MAX_ASYNC_WARNED = False
 
 
-def _get_max_async_children() -> int:
+def _get_max_async_children(cfg: Optional[Dict[str, Any]] = None) -> int:
     """Concurrency cap for background (``background=true``) delegations.
 
     DEPRECATED KNOB: ``delegation.max_async_children`` has been unified into
@@ -427,7 +447,7 @@ def _get_max_async_children() -> int:
     one is still present.
     """
     global _LEGACY_MAX_ASYNC_WARNED
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     if cfg.get("max_async_children") is not None and not _LEGACY_MAX_ASYNC_WARNED:
         _LEGACY_MAX_ASYNC_WARNED = True
         logger.warning(
@@ -435,10 +455,10 @@ def _get_max_async_children() -> int:
             "delegation.max_concurrent_children now caps background "
             "delegations too. Remove the stale key from config.yaml."
         )
-    return _get_max_concurrent_children()
+    return _get_max_concurrent_children(cfg)
 
 
-def _get_child_timeout() -> Optional[float]:
+def _get_child_timeout(cfg: Optional[Dict[str, Any]] = None) -> Optional[float]:
     """Read delegation.child_timeout_seconds from config.
 
     Returns the number of seconds a single child agent is allowed to run
@@ -456,7 +476,7 @@ def _get_child_timeout() -> Optional[float]:
     Set ``delegation.child_timeout_seconds`` to a positive number to opt back
     in to a hard cap (floor 30 s); ``0`` or a negative value means disabled.
     """
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     val = cfg.get("child_timeout_seconds")
     if val is not None:
         try:
@@ -480,7 +500,7 @@ def _get_child_timeout() -> Optional[float]:
     return DEFAULT_CHILD_TIMEOUT
 
 
-def _get_max_spawn_depth() -> int:
+def _get_max_spawn_depth(cfg: Optional[Dict[str, Any]] = None) -> int:
     """Read delegation.max_spawn_depth from config, floored at 1 (no ceiling).
 
     depth 0 = parent agent.  max_spawn_depth = N means agents at depths
@@ -495,7 +515,7 @@ def _get_max_spawn_depth() -> int:
     Like max_concurrent_children, there is no upper ceiling — but each
     extra level multiplies API cost, so raise it deliberately.
     """
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     val = cfg.get("max_spawn_depth")
     if val is None:
         return MAX_DEPTH
@@ -519,14 +539,14 @@ def _get_max_spawn_depth() -> int:
     return floored
 
 
-def _get_orchestrator_enabled() -> bool:
+def _get_orchestrator_enabled(cfg: Optional[Dict[str, Any]] = None) -> bool:
     """Global kill switch for the orchestrator role.
 
     When False, role="orchestrator" is silently forced to "leaf" in
     _build_child_agent and the delegation toolset is stripped as before.
     Lets an operator disable the feature without a code revert.
     """
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     val = cfg.get("orchestrator_enabled", True)
     if isinstance(val, bool):
         return val
@@ -536,9 +556,9 @@ def _get_orchestrator_enabled() -> bool:
     return True
 
 
-def _get_inherit_mcp_toolsets() -> bool:
+def _get_inherit_mcp_toolsets(cfg: Optional[Dict[str, Any]] = None) -> bool:
     """Whether narrowed child toolsets should keep the parent's MCP toolsets."""
-    cfg = _load_config()
+    cfg = cfg if cfg is not None else _load_config()
     return is_truthy_value(cfg.get("inherit_mcp_toolsets"), default=True)
 
 
@@ -1100,9 +1120,10 @@ def _build_child_agent(
     # degrades to 'leaf' — keeps the rule predictable.  Callers pass
     # the normalised role (_normalize_role ran in delegate_task) so
     # we only deal with 'leaf' or 'orchestrator' here.
+    delegation_cfg = _load_config(parent_agent)
     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
-    max_spawn = _get_max_spawn_depth()
-    orchestrator_ok = _get_orchestrator_enabled() and child_depth < max_spawn
+    max_spawn = _get_max_spawn_depth(delegation_cfg)
+    orchestrator_ok = _get_orchestrator_enabled(delegation_cfg) and child_depth < max_spawn
     effective_role = role if (role == "orchestrator" and orchestrator_ok) else "leaf"
 
     # ── Subagent identity (stable across events, 0-indexed for TUI) ─────
@@ -1113,8 +1134,6 @@ def _build_child_agent(
     subagent_id = f"sa-{task_index}-{_uuid.uuid4().hex[:8]}"
     parent_subagent_id = getattr(parent_agent, "_subagent_id", None)
     tui_depth = max(0, child_depth - 1)  # 0 = first-level child for the UI
-
-    delegation_cfg = _load_config()
 
     # When no explicit toolsets given, inherit from parent's enabled toolsets
     # so disabled tools (e.g. web) don't leak to subagents.
@@ -1141,7 +1160,7 @@ def _build_child_agent(
         # toolset names (e.g. web, terminal) are recognised during intersection.
         expanded_parent = _expand_parent_toolsets(parent_toolsets)
         child_toolsets = [t for t in toolsets if t in expanded_parent]
-        if _get_inherit_mcp_toolsets():
+        if _get_inherit_mcp_toolsets(delegation_cfg):
             child_toolsets = _preserve_parent_mcp_toolsets(
                 child_toolsets, parent_toolsets
             )
@@ -1389,6 +1408,7 @@ def _build_child_agent(
     child._parent_subagent_id = parent_subagent_id
     child._subagent_goal = goal
     child._parent_turn_id = getattr(parent_agent, "_current_turn_id", "") or ""
+    child._delegation_config_override = dict(delegation_cfg)
     # Stable sidebar marker: delegate subagent sessions must stay out of
     # session pickers even when a parent delete orphans them (parent_session_id
     # → NULL). Mirrors /branch's ``_branched_from`` pattern — see
@@ -1931,7 +1951,7 @@ def _run_single_child(
         # Run child with an optional hard timeout (off by default —
         # result(timeout=None) blocks until the child finishes). Stuck-child
         # protection comes from the heartbeat staleness monitor instead.
-        child_timeout = _get_child_timeout()
+        child_timeout = _get_child_timeout(getattr(child, "_delegation_config_override", None))
         # Daemon worker (tools.daemon_pool): a timed-out child is abandoned
         # below; a stdlib non-daemon worker would then block interpreter
         # exit at atexit-join time if the child never unwinds.
@@ -2428,10 +2448,15 @@ def delegate_task(
     # combined "wait for all" — fan-out is exactly N background subagents.
     background = is_truthy_value(background, default=False) if background is not None else False
 
+    # Load config. Prefer a parent-scoped override for nested orchestrators
+    # (for example Fable -> Opus COO -> Codex leaf) so profile-specific
+    # delegation.provider/model does not fall back to the process-global config.
+    cfg = _load_config(parent_agent)
+
     # Depth limit — configurable via delegation.max_spawn_depth,
     # default 2 for parity with the original MAX_DEPTH constant.
     depth = getattr(parent_agent, "_delegate_depth", 0)
-    max_spawn = _get_max_spawn_depth()
+    max_spawn = _get_max_spawn_depth(cfg)
     if depth >= max_spawn:
         return json.dumps(
             {
@@ -2445,8 +2470,6 @@ def delegate_task(
             }
         )
 
-    # Load config
-    cfg = _load_config()
     default_max_iter = cfg.get("max_iterations", DEFAULT_MAX_ITERATIONS)
     # Model-supplied max_iterations is ignored — the config value is authoritative
     # so users get predictable budgets. The kwarg is retained for internal callers
@@ -2472,7 +2495,7 @@ def delegate_task(
         return tool_error(str(exc))
 
     # Normalize to task list
-    max_children = _get_max_concurrent_children()
+    max_children = _get_max_concurrent_children(cfg)
     recovered_tasks, tasks_error = _recover_tasks_from_json_string(tasks)
     if tasks_error:
         return tool_error(tasks_error)
@@ -2906,7 +2929,7 @@ def delegate_task(
             parent_session_id=_parent_session_id,
             runner=_batch_runner,
             interrupt_fn=_batch_interrupt,
-            max_async_children=_get_max_async_children(),
+            max_async_children=_get_max_async_children(cfg),
         )
 
         if dispatch.get("status") == "dispatched":
@@ -3169,10 +3192,11 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     }
 
 
-def _load_config() -> dict:
+def _load_config(parent_agent=None) -> dict:
     """Load delegation config from the active Hermes config.
 
-    Prefer the shared persistent loader because it follows the active
+    A parent-agent override wins for nested profile-scoped orchestrators.
+    Otherwise prefer the shared persistent loader because it follows the active
     HERMES_HOME/profile. ``cli.CLI_CONFIG`` is a legacy fallback for entry
     points that cannot import the shared loader; importing it first can return
     an old default ``delegation`` block and hide user-set keys such as
@@ -3188,6 +3212,13 @@ def _load_config() -> dict:
     flag is set we keep ``cli.CLI_CONFIG`` authoritative to preserve the
     flag's contract of suppressing user config.yaml settings.
     """
+    try:
+        override = getattr(parent_agent, "_delegation_config_override", None)
+        if isinstance(override, dict) and override:
+            return dict(override)
+    except Exception:
+        pass
+
     prefer_legacy = os.environ.get("HERMES_IGNORE_USER_CONFIG") == "1"
     if not prefer_legacy:
         try:
