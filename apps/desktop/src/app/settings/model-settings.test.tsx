@@ -21,7 +21,6 @@ const saveMoaModels = vi.fn()
 const setEnvVar = vi.fn()
 const getHermesConfigRecord = vi.fn()
 const saveHermesConfig = vi.fn()
-const saveMoaModels = vi.fn()
 const startManualProviderOAuth = vi.fn()
 const setApiRequestProfile = vi.fn()
 const getProfiles = vi.fn()
@@ -38,7 +37,6 @@ vi.mock('@/hermes', () => ({
   setEnvVar: (key: string, value: string) => setEnvVar(key, value),
   getHermesConfigRecord: () => getHermesConfigRecord(),
   saveHermesConfig: (config: unknown) => saveHermesConfig(config),
-  saveMoaModels: (body: unknown) => saveMoaModels(body),
   setApiRequestProfile: (profile: null | string) => setApiRequestProfile(profile),
   getProfiles: () => getProfiles()
 }))
