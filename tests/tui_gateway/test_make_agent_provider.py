@@ -6,6 +6,7 @@ provider/base_url/api_key empty in AIAgent, causing HTTP 404.
 """
 
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 
@@ -58,6 +59,99 @@ def test_make_agent_passes_resolved_provider():
         assert call_kwargs.kwargs["base_url"] == "https://api.anthropic.com"
         assert call_kwargs.kwargs["api_key"] == "sk-test-key"
         assert call_kwargs.kwargs["api_mode"] == "anthropic_messages"
+
+
+def test_make_agent_preserves_profile_claude_cli_runtime_for_desktop_model_pick():
+    """A desktop model override must not erase the profile's CLI transport.
+
+    The desktop exposes Anthropic as the visible provider even when the active
+    profile transports that same model through Claude CLI. Losing the runtime
+    here disables transactional Fable resume and forces every tool turn fresh.
+    """
+
+    fake_runtime = {
+        "provider": "anthropic",
+        "base_url": "",
+        "api_key": "claude-cli",
+        "api_mode": "claude_cli",
+        "command": "claude",
+        "args": [],
+        "credential_pool": None,
+    }
+    fake_cfg = {
+        "agent": {"system_prompt": ""},
+        "HERMES_FABLE_TRANSACTIONAL_MCP": 1,
+        "HERMES_FABLE_RESUME": 0,
+        "model": {
+            "default": "claude-fable-5",
+            "provider": "anthropic",
+            "runtime": "claude-cli",
+            "api_mode": "claude_cli",
+        },
+    }
+
+    with (
+        patch("tui_gateway.server._load_cfg", return_value=fake_cfg),
+        patch("tui_gateway.server._get_db", return_value=MagicMock()),
+        patch("tui_gateway.server._load_reasoning_config", return_value=None),
+        patch("tui_gateway.server._load_service_tier", return_value=None),
+        patch("tui_gateway.server._load_enabled_toolsets", return_value=None),
+        patch(
+            "hermes_cli.runtime_provider.resolve_runtime_provider",
+            return_value=fake_runtime,
+        ) as mock_resolve,
+        patch("run_agent.AIAgent") as mock_agent,
+    ):
+        from tui_gateway.server import _make_agent
+
+        built = _make_agent(
+            "sid-fable-desktop",
+            "key-fable-desktop",
+            model_override={"model": "claude-fable-5", "provider": "anthropic"},
+        )
+
+        assert mock_resolve.call_args.kwargs["requested"] == "claude-cli"
+        kwargs = mock_agent.call_args.kwargs
+        assert kwargs["provider"] == "anthropic"
+        assert kwargs["api_mode"] == "claude_cli"
+        assert kwargs["acp_command"] == "claude"
+        assert built._fable_transactional_mcp is True
+        assert built._claude_cli_runtime.transactional_fable_mcp is True
+        assert built._fable_resume is False
+        assert built._claude_cli_runtime.resume_fable_sessions is False
+
+
+def test_profile_fable_worker_env_carries_transactional_policy(tmp_path: Path):
+    (tmp_path / "config.yaml").write_text(
+        "HERMES_FABLE_TOOL_ROUTER: 1\n"
+        "HERMES_FABLE_TRANSACTIONAL_MCP: 1\n"
+        "HERMES_FABLE_RESUME: 0\n"
+        "HERMES_FABLE_CONTROLLER: 0\n"
+        "unrelated: ignored\n",
+        encoding="utf-8",
+    )
+
+    from tui_gateway.server import _profile_fable_worker_env
+
+    assert _profile_fable_worker_env(tmp_path) == {
+        "HERMES_FABLE_TOOL_ROUTER": "1",
+        "HERMES_FABLE_TRANSACTIONAL_MCP": "1",
+        "HERMES_FABLE_RESUME": "0",
+        "HERMES_FABLE_CONTROLLER": "0",
+    }
+
+
+def test_slash_worker_captures_profile_runtime_env(monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", "/tmp/fabulous")
+    monkeypatch.setenv("HERMES_FABLE_TRANSACTIONAL_MCP", "1")
+    monkeypatch.setenv("UNRELATED_SECRET", "not-copied")
+
+    from tui_gateway.slash_worker import _capture_profile_runtime_env
+
+    assert _capture_profile_runtime_env() == {
+        "HERMES_HOME": "/tmp/fabulous",
+        "HERMES_FABLE_TRANSACTIONAL_MCP": "1",
+    }
 
 
 def test_make_agent_forwards_provider_routing():

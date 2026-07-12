@@ -51,6 +51,15 @@ _ORPHAN_GRACE_S = max(0.0, _env_float("HERMES_SLASH_WATCHDOG_GRACE_S", 5.0))
 _in_flight = threading.Event()  # set while a command is executing
 
 
+def _capture_profile_runtime_env() -> dict[str, str]:
+    """Keep profile identity stable across HermesCLI's scoped env loading."""
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key == "HERMES_HOME" or key.startswith("HERMES_FABLE_")
+    }
+
+
 def _is_orphaned(original_ppid, parent_create_time, getppid=os.getppid) -> bool:
     """True once our spawning gateway is gone. Compare to the ORIGINAL ppid
     (never ==1: Linux reparents to a subreaper) and guard PID reuse via
@@ -139,6 +148,7 @@ def main():
     p.add_argument("--model", default="")
     args = p.parse_args()
 
+    profile_runtime_env = _capture_profile_runtime_env()
     os.environ["HERMES_SESSION_KEY"] = args.session_key
     os.environ["HERMES_INTERACTIVE"] = "1"
 
@@ -154,6 +164,10 @@ def main():
 
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         cli = HermesCLI(model=args.model or None, compact=True, resume=args.session_key, verbose=False)
+    os.environ.update(profile_runtime_env)
+    from agent.fable_tool_router import set_fable_runtime_settings
+
+    set_fable_runtime_settings(profile_runtime_env)
 
     for raw in sys.stdin:
         line = raw.strip()
@@ -163,6 +177,8 @@ def main():
         _in_flight.set()
         rid = None
         try:
+            os.environ.update(profile_runtime_env)
+            set_fable_runtime_settings(profile_runtime_env)
             req = json.loads(line)
             rid = req.get("id")
             out = _run(cli, req.get("command", ""))

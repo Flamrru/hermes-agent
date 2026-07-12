@@ -18,6 +18,29 @@ from agent.fable_tool_router import (
 )
 
 
+def test_setting_prefers_explicit_profile_home_config(tmp_path, monkeypatch):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("HERMES_FABLE_TRANSACTIONAL_MCP: 1\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_FABLE_TRANSACTIONAL_MCP", raising=False)
+
+    from agent.fable_tool_router import _setting
+
+    assert _setting("HERMES_FABLE_TRANSACTIONAL_MCP") == "1"
+
+
+def test_runtime_settings_survive_scoped_environment(monkeypatch):
+    from agent.fable_tool_router import _setting, set_fable_runtime_settings
+
+    monkeypatch.delenv("HERMES_FABLE_TRANSACTIONAL_MCP", raising=False)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    set_fable_runtime_settings({"HERMES_FABLE_TRANSACTIONAL_MCP": 1})
+    try:
+        assert _setting("HERMES_FABLE_TRANSACTIONAL_MCP") == "1"
+    finally:
+        set_fable_runtime_settings({})
+
+
 def _agent(**overrides):
     base = {
         "model": "claude-fable-5",

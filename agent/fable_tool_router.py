@@ -23,6 +23,7 @@ _DEFAULT_CONTROLLER_MAX_STEPS = 3
 _DIRECT_INJECT_MAX_CHARS = 32_000
 _DIRECT_INJECT_MAX_FILES = 3
 _FABLE_RUN_LEDGER_DIR = "fable_runs"
+_RUNTIME_SETTING_OVERRIDES: dict[str, str] = {}
 _TRANSACTIONAL_REFUSAL_CONTEXT_MARKER = (
     "Der letzte gute Fable-Kontext wurde unverändert erhalten."
 )
@@ -152,7 +153,16 @@ def fable_tool_policy_enabled() -> bool:
 
 
 def fable_transactional_mcp_enabled(agent: Any = None) -> bool:
-    raw = _setting("HERMES_FABLE_TRANSACTIONAL_MCP", "").strip().lower()
+    agent_override = (
+        getattr(agent, "_fable_transactional_mcp", None)
+        if agent is not None
+        else None
+    )
+    raw = (
+        str(agent_override)
+        if agent_override is not None
+        else _setting("HERMES_FABLE_TRANSACTIONAL_MCP", "")
+    ).strip().lower()
     if raw not in {"1", "true", "yes", "on"}:
         return False
     if agent is None:
@@ -1461,6 +1471,25 @@ def _setting(name: str, default: str = "") -> str:
     env_value = os.getenv(name)
     if env_value is not None:
         return env_value
+    runtime_value = _RUNTIME_SETTING_OVERRIDES.get(name)
+    if runtime_value is not None:
+        return runtime_value
+    profile_home = str(os.getenv("HERMES_HOME") or "").strip()
+    if profile_home:
+        try:
+            import yaml
+
+            config_path = Path(profile_home).expanduser() / "config.yaml"
+            with open(config_path, encoding="utf-8") as handle:
+                profile_config = yaml.safe_load(handle) or {}
+            if isinstance(profile_config, dict) and name in profile_config:
+                return str(profile_config[name])
+        except Exception:
+            logger.debug(
+                "Could not read Fable setting %s from explicit HERMES_HOME",
+                name,
+                exc_info=True,
+            )
     try:
         from hermes_cli.config import load_config
 
@@ -1470,6 +1499,18 @@ def _setting(name: str, default: str = "") -> str:
     except Exception:
         pass
     return default
+
+
+def set_fable_runtime_settings(settings: dict[str, Any]) -> None:
+    """Pin profile policy for a persistent worker whose env is turn-scoped."""
+    _RUNTIME_SETTING_OVERRIDES.clear()
+    _RUNTIME_SETTING_OVERRIDES.update(
+        {
+            str(key): str(value)
+            for key, value in settings.items()
+            if str(key).startswith("HERMES_FABLE_") and value is not None
+        }
+    )
 
 
 def _setting_int(name: str, default: int) -> int:

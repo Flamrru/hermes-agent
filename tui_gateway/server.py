@@ -317,6 +317,7 @@ class _SlashWorker:
             # config/skills/state against the session's profile home, not the
             # gateway's launch HERMES_HOME (#40677).
             env["HERMES_HOME"] = str(profile_home)
+            env.update(_profile_fable_worker_env(Path(profile_home)))
 
         # start_new_session=True detaches the slash worker into its own
         # process group / session. Without this, the worker inherits the
@@ -1101,6 +1102,35 @@ def _profile_configured_cwd(profile_home: Path | None) -> str | None:
         return _configured_cwd_from_cfg(data)
     except Exception:
         return None
+
+
+_PROFILE_FABLE_WORKER_ENV_KEYS = (
+    "HERMES_FABLE_TOOL_ROUTER",
+    "HERMES_FABLE_TRANSACTIONAL_MCP",
+    "HERMES_FABLE_RESUME",
+    "HERMES_FABLE_CONTROLLER",
+    "HERMES_FABLE_CONTROLLER_MAX_STEPS",
+    "HERMES_FABLE_TOOL_WORKER_MODEL",
+    "HERMES_FABLE_TOOL_WORKER_MAX_ITERATIONS",
+)
+
+
+def _profile_fable_worker_env(profile_home: Path) -> dict[str, str]:
+    """Carry profile-only Fable policy across the persistent worker boundary."""
+    try:
+        import yaml
+
+        with open(Path(profile_home) / "config.yaml", encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+    except Exception:
+        return {}
+    if not isinstance(config, dict):
+        return {}
+    return {
+        key: str(config[key])
+        for key in _PROFILE_FABLE_WORKER_ENV_KEYS
+        if config.get(key) is not None
+    }
 
 
 def _launch_configured_cwd() -> str | None:
@@ -4663,6 +4693,23 @@ def _make_agent(
     if isinstance(model_override, dict) and model_override.get("model"):
         model = str(model_override.get("model") or "")
         requested_provider = model_override.get("provider") or provider_override or None
+        configured_model = cfg.get("model") or {}
+        if isinstance(configured_model, dict):
+            configured_default = str(configured_model.get("default") or "").strip()
+            configured_runtime = str(configured_model.get("runtime") or "").strip().lower()
+            configured_api_mode = str(configured_model.get("api_mode") or "").strip().lower()
+            visible_provider = str(requested_provider or "").strip().lower()
+            if (
+                model.strip() == configured_default
+                and (configured_runtime == "claude-cli" or configured_api_mode == "claude_cli")
+                and visible_provider in {"", "anthropic", "claude-cli"}
+            ):
+                # Desktop sends the user-facing/billing provider (anthropic)
+                # with its model pick. For a profile whose selected model is
+                # explicitly transported through Claude CLI, retain that
+                # runtime identity instead of silently rebuilding the session
+                # as chat_completions and relying on late auto-routing.
+                requested_provider = "claude-cli"
         override_base_url = model_override.get("base_url")
         override_api_key = model_override.get("api_key")
         override_api_mode = model_override.get("api_mode")
@@ -4711,7 +4758,7 @@ def _make_agent(
             "target_model": model or None,
         })
     _pr = _load_provider_routing()
-    return AIAgent(
+    built_agent = AIAgent(
         model=model,
         max_iterations=_cfg_max_turns(cfg, 90),
         provider=runtime.get("provider"),
@@ -4758,6 +4805,21 @@ def _make_agent(
         fallback_model=_load_fallback_model(),
         **_agent_cbs(sid),
     )
+    transactional_raw = cfg.get("HERMES_FABLE_TRANSACTIONAL_MCP")
+    if transactional_raw is not None:
+        transactional_enabled = is_truthy_value(transactional_raw)
+        built_agent._fable_transactional_mcp = transactional_enabled
+        claude_runtime = getattr(built_agent, "_claude_cli_runtime", None)
+        if claude_runtime is not None:
+            claude_runtime.transactional_fable_mcp = transactional_enabled
+    resume_raw = cfg.get("HERMES_FABLE_RESUME")
+    if resume_raw is not None:
+        resume_enabled = is_truthy_value(resume_raw)
+        built_agent._fable_resume = resume_enabled
+        claude_runtime = getattr(built_agent, "_claude_cli_runtime", None)
+        if claude_runtime is not None:
+            claude_runtime.resume_fable_sessions = resume_enabled
+    return built_agent
 
 
 def _init_session(

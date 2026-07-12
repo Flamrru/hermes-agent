@@ -1276,6 +1276,8 @@ class ClaudeCliRuntime:
         enabled_tools: list[str] | None = None,
         enabled_toolsets: list[str] | None = None,
         disabled_toolsets: list[str] | None = None,
+        transactional_fable_mcp: bool | None = None,
+        resume_fable_sessions: bool | None = None,
     ):
         self.command = command or resolve_claude_cli_command()
         self.args = list(args if args is not None else resolve_claude_cli_args())
@@ -1287,6 +1289,8 @@ class ClaudeCliRuntime:
         self.enabled_tools = _stable_tool_names(enabled_tools or [])
         self.enabled_toolsets = list(enabled_toolsets) if enabled_toolsets is not None else None
         self.disabled_toolsets = list(disabled_toolsets) if disabled_toolsets is not None else None
+        self.transactional_fable_mcp = transactional_fable_mcp
+        self.resume_fable_sessions = resume_fable_sessions
         self._session_file = get_hermes_home() / _SESSION_FILE_NAME
         self._active_proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
@@ -1355,12 +1359,36 @@ class ClaudeCliRuntime:
         )
         fable_model = _is_claude_cli_fable_model(normalized_model)
         transactional_fable_mcp = False
+        resume_fable_sessions = True
         if fable_model:
             try:
-                from agent.fable_tool_router import fable_transactional_mcp_enabled
+                from agent.fable_tool_router import (
+                    _setting as _fable_setting,
+                    fable_transactional_mcp_enabled,
+                )
 
-                transactional_fable_mcp = fable_transactional_mcp_enabled(
-                    SimpleNamespace(model=normalized_model, api_mode=CLAUDE_CLI_API_MODE)
+                transactional_fable_mcp = (
+                    bool(self.transactional_fable_mcp)
+                    if self.transactional_fable_mcp is not None
+                    else fable_transactional_mcp_enabled(
+                        SimpleNamespace(model=normalized_model, api_mode=CLAUDE_CLI_API_MODE)
+                    )
+                )
+                resume_fable_sessions = (
+                    bool(self.resume_fable_sessions)
+                    if self.resume_fable_sessions is not None
+                    else _fable_setting("HERMES_FABLE_RESUME", "1")
+                    .strip()
+                    .lower()
+                    not in {"0", "false", "no", "off"}
+                )
+                logger.debug(
+                    "Claude CLI Fable policy: transactional_mcp=%s raw=%r "
+                    "runtime_override=%r hermes_home=%s",
+                    transactional_fable_mcp,
+                    _fable_setting("HERMES_FABLE_TRANSACTIONAL_MCP", ""),
+                    self.transactional_fable_mcp,
+                    os.environ.get("HERMES_HOME", ""),
                 )
             except Exception:
                 logger.debug(
@@ -1370,6 +1398,9 @@ class ClaudeCliRuntime:
         fable_tool_resume_disabled = bool(
             can_resume and fable_model and tool_names and not transactional_fable_mcp
         )
+        if can_resume and fable_model and not resume_fable_sessions:
+            can_resume = False
+            fresh_reason = "fable_profile_resume_disabled"
         if fable_tool_resume_disabled:
             can_resume = False
             fresh_reason = "fable_tool_resume_disabled"

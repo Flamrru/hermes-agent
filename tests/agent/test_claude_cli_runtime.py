@@ -1611,6 +1611,51 @@ def test_runtime_transactional_fable_tool_followup_forks_and_promotes(tmp_path, 
     assert runtime._load_binding()["session_id"] == "sess-child"
 
 
+def test_runtime_transactional_fable_profile_can_disable_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": cmd, "input": kwargs.get("input")})
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f'{{"type":"result","result":"ok {len(calls)}",'
+                f'"session_id":"sess-{len(calls)}"}}\n'
+            ),
+            stderr="",
+        )
+
+    runtime = ClaudeCliRuntime(
+        command="claude",
+        args=[],
+        cwd=str(tmp_path),
+        session_key="chat-1",
+        transactional_fable_mcp=True,
+        resume_fable_sessions=False,
+    )
+    tools = [{"type": "function", "function": {"name": "terminal", "parameters": {"type": "object"}}}]
+    first_messages = [
+        {"role": "system", "content": "stable system"},
+        {"role": "user", "content": "first"},
+    ]
+    second_messages = first_messages + [
+        {"role": "assistant", "content": "ok 1"},
+        {"role": "user", "content": "second"},
+    ]
+
+    with patch("agent.claude_cli_runtime.ClaudeCliRuntime._run_subprocess", side_effect=fake_run):
+        runtime.complete(model="claude-fable-5", messages=first_messages, tools=tools)
+        runtime.complete(model="claude-fable-5", messages=second_messages, tools=tools)
+
+    assert "--resume" not in calls[1]["cmd"]
+    assert "--fork-session" not in calls[1]["cmd"]
+    assert "--session-id" in calls[1]["cmd"]
+    assert "--system-prompt" in calls[1]["cmd"]
+    assert "first" in calls[1]["input"]
+    assert "second" in calls[1]["input"]
+
+
 def test_runtime_transactional_fable_refusal_preserves_parent_and_skips_failed_turn(
     tmp_path, monkeypatch, caplog
 ):
