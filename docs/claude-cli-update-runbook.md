@@ -3613,3 +3613,54 @@ Current invariant:
 
 Regression coverage lives in
 `tests/hermes_cli/test_gateway_restart_loop.py::TestTerminalToolGatewayLifecycleGuard`.
+
+## 2026-07-12 Upstream Rebase
+
+This update rebased the private branch onto upstream `7b5ba2054` in scratch
+worktree `/tmp/hermes-claude-cli-rebase-20260712-223320`. The pre-update head
+was preserved and pushed privately as
+`backup/claude-cli-provider-before-update-20260712-223320`.
+
+Important conflict decisions:
+
+- Upstream centralized non-streaming provider dispatch in
+  `agent/chat_completion_helpers.py`. Claude CLI now plugs into that shared
+  dispatch instead of restoring the old parallel branch. The Claude path still
+  creates `ClaudeCliRuntime` with the Hermes workspace CWD/toolsets, starts the
+  parent-tool proxy around tool-enabled calls, forwards MCP progress as
+  liveness, and uses Hermes stream-consumer semantics.
+- Model switching keeps upstream's fail-loud base-URL validation, but
+  `api_mode=claude_cli` normalizes the runtime provider to `anthropic` and
+  clears the API base URL.
+- Preflight compression keeps upstream Codex app-server native-compaction
+  behavior. For Claude CLI only, the last provider context pressure remains a
+  lower bound over the rough Hermes estimate before deciding whether Hermes
+  compression should run.
+- Upstream's profile-aware, read-only delegation config loader is retained.
+  A trusted parent agent `_delegation_config_override` takes precedence so the
+  `fabulous` Fable -> Opus -> Codex route survives nested delegation without
+  falling back to another profile's provider.
+- Upstream Desktop profile/workspace helpers were retained while preserving
+  private profile routing and remote-workspace behavior. Desktop's TypeScript
+  Electron tests now run through the repository's `tsx` loader under Node 22;
+  direct `node --test *.ts` could not resolve extensionless TypeScript imports.
+- Upstream schema version `20`, compact session rows, resume-picker filtering,
+  adapter lookup, and display-suppression behavior were retained while keeping
+  Claude-CLI replay sanitization and shadow-row hygiene.
+
+Scratch validation before rollout:
+
+```text
+Claude CLI / compression / Fable / gateway focused matrix: 402 passed
+MCP bridge matrix: 10 passed
+Delegation matrix: 157 passed
+Broad provider/session/background/TUI matrix: 1495 passed, 1 skipped
+Desktop typecheck: passed
+Desktop renderer UI: 158 files, 1264 tests passed
+Desktop Electron/platform: 320 passed, 1 skipped
+Desktop production build: passed
+```
+
+The productive branch, gateways, live Telegram turns, and MacBook Desktop
+deployment must still be validated after moving the branch. Do not describe
+this scratch result as rolled out until those steps are complete.
