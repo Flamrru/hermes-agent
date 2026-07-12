@@ -3693,6 +3693,12 @@ POST_REBASE_RESUME_20260712_B OK
   context_changed=False, prefix_changed=False
   cached_tokens=10317, cache_write_tokens=13955
   context_pressure_tokens=2238, context_pressure_source=jsonl
+
+POST_REBASE_IMAGE_20260712 OK
+  session=20260712_232119_518847f5
+  mode=fresh, input_format=stream-json, cli_images=1
+  prompt_chars=199, native vision_analyze suppression active
+  cache=20040/22673 (88%), context=10565
 ```
 
 The SQLite flush-cursor recovery warning appeared during the tool turn, but a
