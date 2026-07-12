@@ -376,12 +376,18 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
                 return
             agent._fire_stream_delta(text)
 
+        has_stream_consumers = getattr(agent, "_has_stream_consumers", None)
+        should_stream = (
+            bool(has_stream_consumers())
+            if callable(has_stream_consumers)
+            else bool(getattr(agent, "stream_delta_callback", None))
+        )
         return agent._claude_cli_runtime.complete(
             **api_kwargs,
             timeout=get_provider_request_timeout(agent.provider, agent.model),
             stream_callback=(
                 _claude_cli_stream_callback
-                if agent._has_stream_consumers()
+                if should_stream
                 else None
             ),
         )
