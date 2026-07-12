@@ -3664,3 +3664,46 @@ Desktop production build: passed
 The productive branch, gateways, live Telegram turns, and MacBook Desktop
 deployment must still be validated after moving the branch. Do not describe
 this scratch result as rolled out until those steps are complete.
+
+Rollout completed later on 2026-07-12:
+
+```text
+productive/private head: 42ea55b2672fd0761ad7b76cefb6d00dd066d9d8
+default gateway PID: 50291
+chief_of_staff gateway PID after service-definition refresh: 73840
+fabulator gateway PID: 51716
+fabulous gateway PID: 52323
+dashboard PID: 54733
+MacBook Desktop stamp: commit=42ea55b2672f..., dirty=false
+```
+
+Live synthetic Telegram-shaped validation:
+
+```text
+POST_REBASE_FRESH_20260712_A OK
+  session=20260712_231844_51ac4a6a
+  mode=fresh, delta_messages=2, prompt_chars=231
+  model=claude-opus-4-8[1m], tools=51
+  cached_tokens=92441, cache_write_tokens=46756
+  context_pressure_tokens=1384, context_pressure_source=jsonl
+
+POST_REBASE_RESUME_20260712_B OK
+  same Hermes and Claude CLI session
+  mode=resume, delta_messages=1, prompt_chars=116
+  context_changed=False, prefix_changed=False
+  cached_tokens=10317, cache_write_tokens=13955
+  context_pressure_tokens=2238, context_pressure_source=jsonl
+```
+
+The SQLite flush-cursor recovery warning appeared during the tool turn, but a
+direct DB audit confirmed that both user turns, native tool results,
+Claude-CLI shadow audit rows, and both assistant finals were persisted. The
+shadow rows remain audit-only and are excluded from replay as intended.
+
+Profile warning: `fabulator` and `fabulous` currently hash to the same Telegram
+bot token. Hermes correctly permits both profile processes, but Telegram only
+permits one poller per token; `fabulator` owns the connected poller and
+`fabulous` logs token-in-use retries. Do not delete either profile. To make
+both external bots live simultaneously, configure a distinct Telegram token
+for one profile; otherwise keep one profile Desktop/TUI-only or stop its
+long-lived gateway deliberately.
